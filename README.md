@@ -1,4 +1,6 @@
-# ZHLX-AI-tester
+# ZHLX-AI-tester（`poc` 分支：DrissionPage 设计精华 + Playwright 融合验证版）
+
+> **分支说明**：`main` 分支保持纯净的 **V1.0 稳定基线（`v1.0.0`）**；当前 `poc` 分支在其之上新增 [`poc-framework/`](./poc-framework/package.json)（TypeScript），吸收 [DrissionPage](https://github.com/g1879/DrissionPage) 三大核心工程精华（跨 Realm 强韧交互、UI+API 会话共享、本地 Chrome CDP 秒级热调试与极简 POM），同时规避其非商用许可限制并完整继承 V1.0 的 22 条微前端排坑纪律与防假绿红线。详见 [docs/drissionpage-poc-guide.md](./docs/drissionpage-poc-guide.md)。
 
 面向纯内网离线桌面环境（如银河麒麟 V10 / Linux + 本机 Chrome + 私有化 OpenAI 兼容模型网关）的 **AI 辅助 Web UI 自动化测试套件**。
 
@@ -24,7 +26,14 @@ ZHLX-AI-tester/
 ├── .gitignore                                       # 强制屏蔽凭据、报告、截图与离线压缩包
 ├── docs/
 │   ├── architecture.md                              # 5 层技术栈与 ADR-01 ~ ADR-09 架构决策
-│   └── microapp-pitfalls-playbook.md                # 企业微前端 22 大实测排坑手册（P1~P22）
+│   ├── microapp-pitfalls-playbook.md                # 企业微前端 22 大实测排坑手册（P1~P22）
+│   └── drissionpage-poc-guide.md                    # PoC 选型调研、架构融合与 6 项现场验收指南
+├── poc-framework/                                   # [poc 新增] DrissionPage 精华 + Playwright TS 封装层（8/8 离线自检）
+│   ├── core/                                        # MicroAppDriver / HybridSession / CDP Fixtures
+│   ├── components/                                  # ElementPlusAdapter（Teleport/只读下拉/自错隔离/双通道 Toast）
+│   ├── pages/                                       # BaseMicroPage 极简 POM 基类 + DemoEntityPage 样板
+│   ├── tests/                                       # auth.setup.ts + 6 项现场验收 poc-verify.spec.ts
+│   └── test/selftest.ts                             # 零浏览器/零网络离线单元测试 + 脱敏扫描
 ├── pilot-kit/
 │   ├── 00-测试同事快速上手手册.md                     # 测试同事一键装机与填空卡片手册
 │   ├── init.sh                                      # 自动探测 Node/浏览器 + 无损合并 MCP/Skill 初始化脚本

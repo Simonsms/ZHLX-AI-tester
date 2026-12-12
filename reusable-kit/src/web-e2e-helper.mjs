@@ -656,9 +656,10 @@ export async function pickTreeLeaf(scope, labelText, { waitMs = 1200 } = {}) {
   await scrollCenterAndClick(trigger);
   await scope.waitForTimeout?.(waitMs);
 
+  const relRoot = typeof scope.page === 'function' ? scope.page() : scope;
   const leaf = scope
     .locator('.el-tree-node__content')
-    .filter({ has: scope.locator('.el-tree-node__expand-icon.is-leaf') })
+    .filter({ has: relRoot.locator('.el-tree-node__expand-icon.is-leaf') })
     .last();
 
   if (await leaf.isVisible().catch(() => false)) {
@@ -693,8 +694,9 @@ export function locateInputByLabel(scope, labelText) {
  */
 export async function readFieldValidationError(scope, labelText) {
   const clean = String(labelText || '').trim();
+  const relRoot = typeof scope.page === 'function' ? scope.page() : scope;
   const formItem = scope.locator('.el-form-item, [class*="form-item"]').filter({
-    has: scope.locator('.el-form-item__label, label', { hasText: clean }),
+    has: relRoot.locator('.el-form-item__label, label', { hasText: clean }),
   }).first();
 
   const selfErr = (
@@ -1215,10 +1217,11 @@ export async function ensureAppLoggedIn(context, page, opts = {}) {
  */
 export async function selectReadonlyOption(scope, labelText, optionText = '', { timeout = 10000 } = {}) {
   const clean = String(labelText || '').trim();
+  const relRoot = typeof scope.page === 'function' ? scope.page() : scope;
   const selectContainer = clean
     ? scope
         .locator('.el-form-item, [class*="form-item"]')
-        .filter({ has: scope.locator('.el-form-item__label, label', { hasText: clean }) })
+        .filter({ has: relRoot.locator('.el-form-item__label, label', { hasText: clean }) })
         .locator('.el-select')
         .first()
     : scope.locator('.el-select').first();
@@ -1309,7 +1312,10 @@ export async function waitForToastMatch(page, pattern, { timeoutMs = 5000, inter
 
   while (Date.now() <= deadline) {
     const domTexts = await page.locator('.el-message').allTextContents().catch(() => []);
-    const recorded = await page.evaluate(() => (Array.isArray(window.__WB_MSGS__) ? window.__WB_MSGS__ : [])).catch(() => []);
+    const recordedRaw = await page
+      .evaluate(() => (Array.isArray(window.__WB_MSGS__) ? window.__WB_MSGS__ : []))
+      .catch(() => []);
+    const recorded = Array.isArray(recordedRaw) ? recordedRaw : [];
     lastMsgs = Array.from(
       new Set([...domTexts, ...recorded].map((s) => String(s || '').replace(/\s+/g, ' ').trim()).filter(Boolean)),
     );
