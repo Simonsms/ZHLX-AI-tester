@@ -1,0 +1,125 @@
+# ZHLX-AI-tester
+
+面向纯内网离线桌面环境（如银河麒麟 V10 / Linux + 本机 Chrome + 私有化 OpenAI 兼容模型网关）的 **AI 辅助 Web UI 自动化测试套件**。
+
+核心理念：**AI 负责探索、脚本沉淀与失败归因；日常高频回归运行确定性 Playwright 脚本（0 模型算力消耗），并以四态分流机制严防“假绿”。**
+
+---
+
+## 核心特性
+
+- **微前端实战验证**：针对 `micro-app` / `iframe` + Vue 3 + Element Plus 企业 B 端系统沉淀 **22 条排坑纪律（P1~P22）** 与确定性 Helper（见 [docs/microapp-pitfalls-playbook.md](./docs/microapp-pitfalls-playbook.md)）。
+- **零第三方依赖零件库（`reusable-kit/`）**：纯 Node 20+/24 离线直跑，覆盖 `.xlsx`/`.csv` 用例加载、四态单文件红框 HTML 验收报告、原子增量落盘、防空数组假绿网络审计器（`api=0` 强制标 `NO_API`）、`waitForResponse` 列表强等、短寿命 toast 双通道捕获与 `sessionStorage` 登录态复用辅助。
+- **开箱即用的 WorkBuddy Skill 与试点脚手架**：提供经纯内网实机验收的 [workbuddy/skills/enterprise-web-e2e/SKILL.md](./workbuddy/skills/enterprise-web-e2e/SKILL.md)（v1.1）与 [pilot-kit/](./pilot-kit/00-测试同事快速上手手册.md)，支持测试团队一键初始化，并为后续升级内网公共业务级 MCP 服务保持平滑兼容。
+- **零明文凭据设计**：目标地址、租户、账号密码、业务路由一律经环境变量或运行时匿名接口注入，内置全仓脱敏红线扫描（`node reusable-kit/test/selftest.mjs`）。
+
+---
+
+## 目录结构
+
+```text
+ZHLX-AI-tester/
+├── README.md                                        # 项目总览与快速开始
+├── .env.example                                     # 环境变量模板（禁止提交真实 .env）
+├── .gitignore                                       # 强制屏蔽凭据、报告、截图与离线压缩包
+├── docs/
+│   ├── architecture.md                              # 5 层技术栈与 ADR-01 ~ ADR-09 架构决策
+│   └── microapp-pitfalls-playbook.md                # 企业微前端 22 大实测排坑手册（P1~P22）
+├── pilot-kit/
+│   ├── 00-测试同事快速上手手册.md                     # 测试同事一键装机与填空卡片手册
+│   ├── init.sh                                      # 自动探测 Node/浏览器 + 无损合并 MCP/Skill 初始化脚本
+│   ├── save-auth.sh                                 # 一键保存双通道免登录态（cookies + storage）
+│   ├── run-test.sh                                  # 一键运行 --repeat-each 0 算力回归脚本
+│   └── cases/                                       # 人工冻结核心断言与脚本映射台账模板
+├── tools/
+│   ├── env_check.sh                                 # Linux / 银河麒麟 V10 宿主机只读环境采集脚本
+│   ├── llm_day1_probe.py                            # 零依赖大模型 4 维压测脚本（连通/ToolCalling/视觉/长表）
+│   └── day2_smoke_chrome.mjs                        # 10 秒本机 Chrome 驱动最小冒烟脚本
+├── workbuddy/
+│   ├── mcp.example.json                             # WorkBuddy 离线 Playwright MCP 配置模板
+│   └── skills/enterprise-web-e2e/SKILL.md           # WorkBuddy 团队共享技能 v1.1（可直接导入）
+└── reusable-kit/                                    # 零依赖核心零件库（13/13 离线自检通过）
+    ├── package.json
+    ├── README.md
+    ├── src/                                         # xlsx-parser / case-loader / report-generator / web-e2e-helper / utils
+    ├── examples/                                    # 无假绿列表模板、实体新增写操作黄金模板、通用草稿模板与配置
+    └── test/selftest.mjs                            # 离线单元测试 + 全仓脱敏红线扫描
+```
+
+---
+
+## 快速开始
+
+### 1. 运行离线自检与脱敏扫描（零浏览器、零网络依赖）
+
+```bash
+node reusable-kit/test/selftest.mjs
+```
+
+### 2. 双通道免登录态初始化（推荐，前期可手动登录，后续全自动免重登）
+
+```bash
+# 方式 A（推荐前期）：打开本机 Chrome 手动完成一次登录，自动落盘 .auth/app-auth.json（0600 权限）
+APP_BASE_URL="http://<internal-host>" node ./reusable-kit/examples/save-auth.mjs
+
+# 方式 B（秒级从已登录 Chrome 抓态）：
+APP_BASE_URL="http://<internal-host>" TEST_CDP_URL="http://127.0.0.1:9222" \
+  node ./reusable-kit/examples/save-auth.mjs
+
+# 方式 C（无人值守自动首登存态）：
+APP_BASE_URL="http://<internal-host>" APP_USER="<test-account>" APP_PASS="<test-password>" \
+  node ./reusable-kit/examples/save-auth.mjs --auto
+```
+
+保存后，运行所有 `.spec.mjs` 示例将通过 `ensureAppLoggedIn()` 自动注入 `cookies + localStorage + sessionStorage` 实现免重登；若 token 过期被踢回 `/login`，自动回退重新登录并刷新快照。
+
+### 3. 纯内网宿主机基线探测（首次部署前）
+
+```bash
+# 1) 采集宿主机 OS / glibc / Node / Chrome / 共享库状态（只读）
+bash tools/env_check.sh
+
+# 2) 压测内网 OpenAI 兼容模型（Python 3.6+ 零第三方依赖）
+python3 tools/llm_day1_probe.py \
+  --base-url "http://<internal-llm-gateway>/v1" \
+  --api-key "$LLM_API_KEY" \
+  --model "<model-id>" \
+  --rounds 10 \
+  --a11y-rows "50,150"
+```
+
+### 4. 接入 WorkBuddy（团队单体试用）
+
+1. 在内网宿主机准备好离线 `node_modules`（含 `@playwright/mcp`、`@playwright/cli`、`@playwright/test`），并在工作目录创建 `node_modules` 软链（或直接使用 `pilot-kit/init.sh` 自动完成）。
+2. 参考 [workbuddy/mcp.example.json](./workbuddy/mcp.example.json) 在 WorkBuddy 中配置本地离线 Playwright MCP（推荐使用绝对路径，纯内网严禁使用 `npx`；单体试用优先 CDP 直连本机已登录 Chrome 跳过登录摩擦）。
+3. 在 WorkBuddy 客户端「技能 / Skills」中导入目录 `workbuddy/skills/enterprise-web-e2e/`。
+
+### 5. 运行标准无假绿示例脚本（`--repeat-each=3`）
+
+```bash
+PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+APP_BASE_URL="http://<internal-host>" \
+APP_USER="<test-account>" \
+APP_PASS="<test-password>" \
+  node ./node_modules/@playwright/test/cli.js test \
+  list-init.spec.mjs \
+  --config=./reusable-kit/examples/playwright.config.mjs \
+  --repeat-each=3
+```
+
+---
+
+## 防“假绿”与安全红线
+
+1. **四态分流**：执行偏差强制归类为 `PASS` / `FAIL_LOCATOR` / `FIX_CASE` / `SUSPECT_BUG`，严禁为跑绿静默删改核心业务断言。
+2. **禁止无效断言**：严禁 `expect(true).toBe(true)`；业务接口捕获数为 `0`（`api=0`）时必须判为 `NO_API`，严禁误判 `ALL_2xx`。
+3. **写操作护栏**：新建测试数据强制加 `AUTO_WB_` 前缀；试点期仅允许暂存/保存草稿，严禁自动触发提交、外部推送或删除非测试数据。
+4. **严禁明文凭据与敏感截图入库**：所有真实域名、账号密码、token、带水印截图及离线压缩包均已被 `.gitignore` 屏蔽。
+
+---
+
+## 演进规划
+
+- **V1.0（当前封版）**：WorkBuddy + Playwright 离线闭环、22 大排坑 Helper、**双通道免重登标配（`save-auth.mjs` + `ensureAppLoggedIn`）**、`reusable-kit/` 零件库（13/13 离线自检）、读写 P0 实测模板、团队 `SKILL.md` v1.1 与 `pilot-kit/` 试点脚手架。
+- **V1.1（团队试点扩面）**：小范围测试同事试点、实测双通道免重登提速、扩面至 20~50 条核心 P0/P1 确定性回归。
+- **V2.0（三支柱平台化）**：对齐 **「01 统一 LLM 网关 + 02 测试专用 RAG 向量知识库（切片历史缺陷/业务契约/排坑规则/用例规范，复用内网现成 Embedding & Reranker 模型）+ 03 业务级测试 MCP Server（Streamable HTTP/SSE + 异步队列 + 硬护栏）」**，向团队多人与 CI 开放共享服务。

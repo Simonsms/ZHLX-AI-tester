@@ -1,0 +1,49 @@
+# Dependencies & local offline bundles
+node_modules/
+*.tar.gz
+*.tgz
+*.zip
+
+# Secrets, credentials & auth state
+.env
+.env.*
+!.env.example
+.auth/
+auth.json
+*auth-session*.json
+*storageState*.json
+*session-storage*.json
+*mcp.json
+!workbuddy/mcp.example.json
+*models.json
+*opencode.json
+
+# Test artifacts, reports & screenshots (may contain internal watermarks)
+playwright-report/
+test-results/
+reports/
+evidence/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.webm
+*.mp4
+*.log
+results_*.json
+batch-result.json
+
+# Internal raw probe & dump outputs
+day1_env_report*.txt
+day1_report_*.json
+day1_vision_*.json
+day1_llm_*.json
+raw_recorded.spec.*
+
+# OS & editor junk
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

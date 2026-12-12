@@ -1,0 +1,18 @@
+{
+  "_comment": "WorkBuddy offline Playwright MCP template. Replace <ABS_PATH_TO_NODE> and <ABS_PATH_TO_TOOLS> with absolute paths on your machine. Do NOT use npx in air-gapped networks. For CDP zero-login mode, replace --executable-path / --headless / --isolated with --cdp-endpoint http://127.0.0.1:9222.",
+  "mcpServers": {
+    "playwright": {
+      "command": "<ABS_PATH_TO_NODE>",
+      "args": [
+        "<ABS_PATH_TO_TOOLS>/pw-mcp-bundle/node_modules/@playwright/mcp/cli.js",
+        "--executable-path",
+        "/usr/bin/google-chrome",
+        "--headless",
+        "--isolated",
+        "--ignore-https-errors",
+        "--viewport-size",
+        "1920x1080"
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+用例编号,所属模块,优先级,用例类型,页面路由,人工冻结的核心断言(严禁AI篡改),对应自动化脚本,执行状态,最新回放结果,负责人,备注
+资源台账_001,基础设置-资源台账,P0,列表初始化,/app/demo/resource/list,URL命中 + 业务分页API 2xx(禁NO_API) + 资源编号/资源名称按标签可见 + 行数>0,reusable-kit/examples/list-init.spec.mjs,已沉淀,6/6 PASS (免登 15~18s),试点样板,已实证通过
+组织部门_005,基础设置-组织部门,P0,列表初始化,/app/demo/department/list,URL命中 + 业务分页API 2xx(禁NO_API) + 部门名称可见 + 行数>0,reusable-kit/examples/list-init.spec.mjs,已沉淀,6/6 PASS (免登 15~18s),试点样板,已实证通过
+资源台账_新增保存回查,基础设置-资源台账,P0,写操作闭环,/app/demo/resource/list,选所属组织 + 填AUTO_WB_编号名称 + POST 2xx + 双通道成功toast + 回列表精确命中1行,reusable-kit/examples/entity-create.spec.mjs,已沉淀,3/3 PASS (免登 26~30s),试点样板,造数需按AUTO_WB_清理
+业务计划_新增暂存,计划管理-业务计划,P0,写操作闭环,/app/demo/plan/list,填必填项 + 点暂存捕获写API 2xx + 生成非空计划编号 + 列表检索命中,reusable-kit/examples/crud-draft.spec.mjs,SUSPECT_BUG,保存0请求真实FAIL,待研发修复,防假绿实证样板(严禁凑绿)
+<待领取_编号>,<待填模块>,P0/P1,列表/写操作,<目标路由>,<填写2-3条不可篡改的核心业务断言>,tests/<模块名>.spec.mjs,待开始,待跑 --repeat-each=3,<你的姓名>,复制本行登记新用例

@@ -1,0 +1,13 @@
+{
+  "name": "web-e2e-reusable-kit",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "纯内网 Web 自动化测试零依赖可复用核心组件包（Excel 用例解析 / 四态单文件 HTML 报告 / 增量落盘 / 微前端 Playwright Helper）",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node test/selftest.mjs"
+  }
+}
