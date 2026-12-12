@@ -92,6 +92,9 @@ done
 cd "$POC_DIR"
 export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 export NODE_PATH="$PW_MODULES${NODE_PATH:+:$NODE_PATH}"
+# 免疫企业内网 http_proxy 劫持 127.0.0.1 CDP 握手（防止 connectOverCDP 返回 404/502）
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
 
 MODE="isolated-dual-auth"
 if [[ -n "${DEBUG_CDP:-${TEST_CDP_URL:-}}" ]]; then

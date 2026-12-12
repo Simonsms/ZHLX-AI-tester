@@ -34,6 +34,8 @@ if [[ -z "$CHROME_BIN" ]]; then
 fi
 
 mkdir -p "$PROFILE_DIR"
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
 EXTRA_ARGS=()
 if [[ "${TEST_NO_SANDBOX:-false}" == "true" ]]; then
   EXTRA_ARGS+=("--no-sandbox")

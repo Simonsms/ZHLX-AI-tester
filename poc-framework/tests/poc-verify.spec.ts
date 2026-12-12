@@ -97,10 +97,13 @@ test.describe('微前端 PoC 现场验收套件（DrissionPage 架构精华 + Pl
       process.env.POC_LIST_ROUTE && !appPage.url().includes(process.env.POC_LIST_ROUTE)
         ? await pageObj.open(process.env.POC_LIST_ROUTE)
         : await pageObj.resolveScope();
-    const res = await ep.selectOption(scope, selectLabel, process.env.POC_SELECT_OPTION || '');
+    const res = await pageObj.select(scope, selectLabel, process.env.POC_SELECT_OPTION || '');
     expect(res.pickedText.length, '未成功选中下拉选项').toBeGreaterThan(0);
     expect(res.popperClosed, '选中下拉项后弹层未正常关闭').toBe(true);
-    test.info().annotations.push({ type: 'SELECT_PICKED', description: res.pickedText });
+    test.info().annotations.push({
+      type: 'SELECT_PICKED',
+      description: `${res.pickedText} (matchedBy=${res.matchedBy}, popperScope=${res.popperScope})`,
+    });
   });
 
   test('Checklist-5: HybridSession UI + API 全通道会话共享校验', async ({ api }) => {
@@ -131,7 +134,7 @@ test.describe('微前端 PoC 现场验收套件（DrissionPage 架构精华 + Pl
     const pageObj = new BaseMicroPage(appPage, driver, ep, {
       subAppName: process.env.POC_SUBAPP_NAME || undefined,
     });
-    const scope = await pageObj.open(listRoute);
+    const scope = await pageObj.open(listRoute, { readyButtonRe: /查\s*询/ });
     const listApiRe = new RegExp(process.env.POC_LIST_API_RE || '/api/.*/page', 'i');
 
     const listState = await pageObj.searchList(scope, {}, listApiRe);

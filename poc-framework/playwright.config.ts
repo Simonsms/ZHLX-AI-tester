@@ -2,11 +2,9 @@ import { defineConfig } from '@playwright/test';
 
 /**
  * PoC 框架专用 Playwright 离线配置：
- *   - 本地开发热调试：设置 DEBUG_CDP=http://127.0.0.1:9222 直接接管本机已登录 Chrome（不关闭浏览器）
+ *   - 本地开发热调试：设置 DEBUG_CDP=http://127.0.0.1:9222 直接接管本机已登录 Chrome（不启动新浏览器）
  *   - 团队/CI 回归：不设 DEBUG_CDP，自动走隔离上下文 + 双通道免重登（.auth/app-auth.json）
  */
-const isCdpDebug = Boolean(process.env.DEBUG_CDP || process.env.TEST_CDP_URL);
-
 export default defineConfig({
   testDir: './tests',
   testMatch: /.*\.spec\.ts$/,
@@ -21,7 +19,8 @@ export default defineConfig({
   use: {
     baseURL: process.env.APP_BASE_URL || process.env.TEST_BASE_URL || 'http://127.0.0.1',
     viewport: { width: 1920, height: 1080 },
-    headless: isCdpDebug ? false : process.env.TEST_HEADLESS !== 'false',
+    // 仅在非 DEBUG_CDP 的隔离启动模式生效；CDP 接管模式连接已有浏览器，忽略此项
+    headless: process.env.TEST_HEADLESS !== 'false',
     ignoreHTTPSErrors: true,
     launchOptions: {
       executablePath:

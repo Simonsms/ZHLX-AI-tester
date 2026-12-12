@@ -28,7 +28,7 @@ ZHLX-AI-tester/
 │   ├── architecture.md                              # 5 层技术栈与 ADR-01 ~ ADR-09 架构决策
 │   ├── microapp-pitfalls-playbook.md                # 企业微前端 22 大实测排坑手册（P1~P22）
 │   └── drissionpage-poc-guide.md                    # PoC 选型调研、架构融合与 6 项现场验收指南
-├── poc-framework/                                   # [poc 新增] DrissionPage 精华 + Playwright TS 封装层（8/8 离线自检）
+├── poc-framework/                                   # [poc 新增] DrissionPage 精华 + Playwright TS 封装层（10/10 离线自检）
 │   ├── core/                                        # MicroAppDriver / HybridSession / CDP Fixtures
 │   ├── components/                                  # ElementPlusAdapter（Teleport/只读下拉/自错隔离/双通道 Toast）
 │   ├── pages/                                       # BaseMicroPage 极简 POM 基类 + DemoEntityPage 样板

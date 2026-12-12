@@ -16,7 +16,7 @@ import {
   createApiAuditor,
   loadDualAuthState,
 } from '../../reusable-kit/src/web-e2e-helper.mjs';
-import { resolveCdpTargetPage } from './cdp-helper.ts';
+import { resolveCdpTargetPage, ensureLocalNoProxy } from './cdp-helper.ts';
 import { MicroAppDriver } from './micro-app-driver.ts';
 import { HybridSession, createHybridSession } from './hybrid-api.ts';
 import { ElementPlusAdapter } from '../components/element-plus.ts';
@@ -41,9 +41,11 @@ export const test = base.extend<PocFixtures>({
     const cdpUrl = process.env.DEBUG_CDP || process.env.TEST_CDP_URL || '';
 
     if (cdpUrl) {
+      // 免疫内网 http_proxy 劫持 127.0.0.1:9222 导致 connectOverCDP 报 404/502
+      ensureLocalNoProxy(cdpUrl);
       const browser = await chromium.connectOverCDP(cdpUrl);
       const { page: activePage } = await resolveCdpTargetPage(browser, {
-        targetRoute: process.env.POC_TARGET_ROUTE || '',
+        targetRoute: process.env.POC_TARGET_ROUTE || process.env.POC_LIST_ROUTE || '',
         baseURL: process.env.APP_BASE_URL || '',
       });
       await installToastRecorder(activePage).catch(() => {});

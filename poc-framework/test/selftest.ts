@@ -14,8 +14,8 @@ import {
   extractBrowserAuth,
   buildAuthHeaders,
 } from '../core/hybrid-api.ts';
-import { resolveCdpTargetPage } from '../core/cdp-helper.ts';
-import { ElementPlusAdapter } from '../components/element-plus.ts';
+import { resolveCdpTargetPage, ensureLocalNoProxy } from '../core/cdp-helper.ts';
+import { ElementPlusAdapter, isPageOrFrame, relativeRoot } from '../components/element-plus.ts';
 import { BaseMicroPage } from '../pages/base-micro-page.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -31,7 +31,6 @@ const runTest = async (name: string, fn: () => Promise<void> | void) => {
 console.log('=== poc-framework 离线自检 ===');
 
 await runTest('MicroAppDriver.safeClick: 原生点击 + 引导遮罩恢复 + 跨 Realm 坐标兜底 + disabled 拒绝盲点', async () => {
-  // 1) 原生正常点击
   const normalPage: any = {
     evaluate: async () => 0,
     waitForTimeout: async () => {},
@@ -46,7 +45,6 @@ await runTest('MicroAppDriver.safeClick: 原生点击 + 引导遮罩恢复 + 跨
   } as any);
   assert.equal(res1.strategy, 'native');
 
-  // 2) disabled 按钮严禁盲点（即便是坐标兜底也不允许绕过 disabled）
   await assert.rejects(
     () =>
       driver1.safeClick({
@@ -57,7 +55,6 @@ await runTest('MicroAppDriver.safeClick: 原生点击 + 引导遮罩恢复 + 跨
     /disabled/,
   );
 
-  // 3) 引导遮罩拦截 -> 清引导 -> 重试原生成功
   let guideAttempts = 0;
   const guidePage: any = {
     evaluate: async (_fn: any, arg: any) => (Array.isArray(arg) && arg.includes('关闭') ? '关闭' : 1),
@@ -77,7 +74,6 @@ await runTest('MicroAppDriver.safeClick: 原生点击 + 引导遮罩恢复 + 跨
   assert.equal(res2.strategy, 'after-dismiss-guide');
   assert.equal(guideAttempts, 2);
 
-  // 4) 跨 Realm 误判 target_covered（无引导遮罩）-> 降级 boundingBox 中心硬件鼠标点击
   let mouseClicked: [number, number] | null = null;
   const realmPage: any = {
     evaluate: async (_fn: any, arg: any) => (Array.isArray(arg) && arg.includes('关闭') ? '' : 0),
@@ -118,7 +114,6 @@ await runTest('MicroAppDriver.safeFill: ASCII 真按键 + 中文同 Realm iframe
   };
   const driver = new MicroAppDriver(mockPage);
 
-  // 1) 纯英文/数字 -> pressSequentially
   const asciiLoc: any = {
     waitFor: async () => {},
     isDisabled: async () => false,
@@ -135,7 +130,6 @@ await runTest('MicroAppDriver.safeFill: ASCII 真按键 + 中文同 Realm iframe
   assert.equal(rAscii.verified, true);
   assert.ok(keysPressed.includes('ControlOrMeta+A'));
 
-  // 2) 中文 + 存在可用同源隐藏 iframe -> iframe-realm
   let zhVal = '';
   const iframeLoc: any = {
     waitFor: async () => {},
@@ -157,7 +151,6 @@ await runTest('MicroAppDriver.safeFill: ASCII 真按键 + 中文同 Realm iframe
   assert.equal(rIframe.strategy, 'iframe-realm');
   assert.equal(rIframe.value, '自动化测试中文');
 
-  // 3) 中文 + 无同源隐藏 iframe -> ime-composition 兜底
   let imeVal = '';
   const imeLoc: any = {
     waitFor: async () => {},
@@ -175,7 +168,6 @@ await runTest('MicroAppDriver.safeFill: ASCII 真按键 + 中文同 Realm iframe
   assert.equal(rIme.strategy, 'ime-composition');
   assert.equal(rIme.value, '中文合成态输入');
 
-  // 4) 回读值不匹配必须显式报错（防假填）
   const brokenLoc: any = {
     ...asciiLoc,
     pressSequentially: async () => {},
@@ -214,7 +206,6 @@ await runTest('MicroAppDriver.clickAndWaitApi: 先监听后点击顺序校验 + 
   assert.equal(res.ok, true);
   assert.equal(res.status, 201);
 
-  // 超时未捕获接口必须抛出 NO_API 拦截异常
   const missDriver = new MicroAppDriver({
     waitForResponse: async () => {
       throw new Error('Timeout');
@@ -275,7 +266,6 @@ await runTest('HybridSession: sessionStorage 优先提取 token + Cookie 同步 
   assert.equal(capturedInitOpts.extraHTTPHeaders.Authorization, 'Bearer session-jwt-123');
   assert.equal(session.getAuthSummary().tokenSource, 'sessionStorage:app:token');
 
-  // 安全红线：拒绝删除非 AUTO_ 前缀的真实业务数据
   await assert.rejects(() => session.safeDeleteAutoRecord('/api/demo/1', '真实业务记录'), /安全拦截/);
   const delRes = await session.safeDeleteAutoRecord('/api/demo/99', 'AUTO_WB_20261212');
   assert.equal(delRes.ok, true);
@@ -283,7 +273,7 @@ await runTest('HybridSession: sessionStorage 优先提取 token + Cookie 同步 
   await session.dispose();
 });
 
-await runTest('resolveCdpTargetPage: 优先命中业务路由标签页（不盲拿 about:blank pages()[0]）', async () => {
+await runTest('CDP Helper: 精准路由标签页匹配 + ensureLocalNoProxy 防代理劫持 127.0.0.1', async () => {
   const blank = { url: () => 'about:blank' };
   const other = { url: () => 'http://example.local/home' };
   const target = { url: () => 'http://example.local/app/demo/resource/list' };
@@ -298,68 +288,190 @@ await runTest('resolveCdpTargetPage: 优先命中业务路由标签页（不盲�
   const hit2 = await resolveCdpTargetPage(mockBrowser);
   assert.equal(hit2.page, other);
   assert.equal(hit2.matchedBy, 'first-http-page');
+
+  const envStub: Record<string, string | undefined> = { NO_PROXY: '.corp.local' };
+  assert.equal(ensureLocalNoProxy('http://127.0.0.1:9222', envStub), true);
+  assert.ok(envStub.NO_PROXY?.includes('127.0.0.1'));
+  assert.ok(envStub.NO_PROXY?.includes('localhost'));
+  assert.ok(envStub.NO_PROXY?.includes('.corp.local'));
+  assert.equal(ensureLocalNoProxy('http://remote.example:9222', envStub), false);
 });
 
-await runTest('ElementPlusAdapter: Teleport 可见弹层选值 + 只读容器点击 + 弹层收起校验', async () => {
+await runTest('ElementPlusAdapter (缺陷 1 回归): 子 Frame（含 .page() 方法）严禁跨 frame 跳主文档 + 同 frame Teleport 命中', async () => {
+  const mainPage: any = {
+    url: () => 'http://example.local/home',
+    mainFrame: () => ({}),
+    evaluate: async () => 0,
+    waitForTimeout: async () => {},
+    locator: () => ({
+      filter: () => ({ first: () => ({ isVisible: async () => false }) }),
+      first: () => ({ isVisible: async () => false }),
+    }),
+  };
+
   let containerClicked = false;
   let optionClicked = false;
-  const mockPage: any = {
-    evaluate: async (fn: any) => (String(fn).includes('__WB_MSGS__') ? [] : 0),
-    waitForTimeout: async () => {},
+  let popperOpen = false;
+  // 真实 Playwright 子 Frame 同时拥有 url() / parentFrame() 与 page()（返回主文档 Page）
+  const subFrame: any = {
+    url: () => 'http://example.local/sub/list',
+    parentFrame: () => ({}),
+    page: () => mainPage,
     locator: (sel: string) => {
-      if (sel.includes('aria-hidden="false"')) {
+      if (sel.includes('form-item')) {
         return {
-          filter: () => ({
-            filter: () => ({
-              first: () => ({
-                waitFor: async () => {},
-                isDisabled: async () => false,
-                evaluate: async () => {},
-                innerText: async () => '示例选项A',
-                click: async () => {
-                  optionClicked = true;
-                },
-              }),
-            }),
-            first: () => ({
-              waitFor: async () => {},
-              isDisabled: async () => false,
-              evaluate: async () => {},
-              innerText: async () => '示例选项A',
-              click: async () => {
-                optionClicked = true;
-              },
-            }),
-          }),
-          first: () => ({ isVisible: async () => false }),
-        };
-      }
-      return { first: () => ({ isVisible: async () => false }) };
-    },
-  };
-  const mockScope: any = {
-    locator: () => ({
-      filter: () => ({
-        locator: () => ({
           first: () => ({
+            isVisible: async () => true,
             waitFor: async () => {},
             isDisabled: async () => false,
             evaluate: async () => {},
             click: async () => {
               containerClicked = true;
+              popperOpen = true;
             },
           }),
-        }),
-      }),
-    }),
+        };
+      }
+      if (sel.includes('el-select-dropdown__item')) {
+        return {
+          filter: () => ({
+            first: () => ({
+              isVisible: async () => popperOpen,
+              waitFor: async () => {},
+              isDisabled: async () => false,
+              evaluate: async () => {},
+              innerText: async () => '子Frame选项A',
+              click: async () => {
+                optionClicked = true;
+                popperOpen = false;
+              },
+            }),
+          }),
+          first: () => ({ isVisible: async () => popperOpen }),
+        };
+      }
+      return { first: () => ({ isVisible: async () => false }) };
+    },
+  };
+
+  assert.equal(isPageOrFrame(subFrame), true);
+  assert.equal(relativeRoot(subFrame, mainPage), subFrame);
+
+  // Locator（无 url/parentFrame/mainFrame）才应返回 scope.page()
+  const mockLocator: any = { page: () => mainPage, locator: () => ({}) };
+  assert.equal(isPageOrFrame(mockLocator), false);
+  assert.equal(relativeRoot(mockLocator, mainPage), mainPage);
+
+  const ep = new ElementPlusAdapter(mainPage);
+  const res = await ep.selectOption(subFrame, '所属组织', '子Frame选项A');
+  assert.equal(containerClicked, true);
+  assert.equal(optionClicked, true);
+  assert.equal(res.pickedText, '子Frame选项A');
+  assert.equal(res.matchedBy, 'form-item');
+  assert.equal(res.popperScope, 'same-frame');
+  assert.equal(res.popperClosed, true);
+});
+
+await runTest('ElementPlusAdapter (缺陷 2 回归): 列表页 0 个 .el-form-item 时自动回退 label-sibling 选中下拉', async () => {
+  let popperOpen = false;
+  const mockPage: any = {
+    url: () => 'http://example.local/app/list',
+    mainFrame: () => ({}),
+    evaluate: async () => 0,
+    waitForTimeout: async () => {},
+    locator: (sel: string) => {
+      if (sel.includes('form-item') || sel.includes('ancestor::')) {
+        return { first: () => ({ isVisible: async () => false }) };
+      }
+      if (sel.includes('following::')) {
+        return {
+          first: () => ({
+            isVisible: async () => true,
+            waitFor: async () => {},
+            isDisabled: async () => false,
+            evaluate: async () => {},
+            click: async () => {
+              popperOpen = true;
+            },
+          }),
+        };
+      }
+      if (sel.includes('el-select-dropdown__item')) {
+        return {
+          filter: () => ({
+            first: () => ({
+              isVisible: async () => popperOpen,
+              waitFor: async () => {},
+              isDisabled: async () => false,
+              evaluate: async () => {},
+              innerText: async () => '列表筛选项1',
+              click: async () => {
+                popperOpen = false;
+              },
+            }),
+          }),
+          first: () => ({ isVisible: async () => popperOpen }),
+        };
+      }
+      return { first: () => ({ isVisible: async () => false }) };
+    },
   };
 
   const ep = new ElementPlusAdapter(mockPage);
-  const res = await ep.selectOption(mockScope, '所属组织', '示例选项A');
-  assert.equal(containerClicked, true);
-  assert.equal(optionClicked, true);
-  assert.equal(res.pickedText, '示例选项A');
+  const res = await ep.selectOption(mockPage, '资源类型', '列表筛选项1');
+  assert.equal(res.matchedBy, 'label-sibling');
+  assert.equal(res.pickedText, '列表筛选项1');
   assert.equal(res.popperClosed, true);
+});
+
+await runTest('BaseMicroPage (缺陷 3 回归): 主文档外壳先出现、子 Frame 延迟挂载【查询】按钮时自动切换作用域无抖动', async () => {
+  let pollTicks = 0;
+  let subQueryClicked = false;
+
+  const mainFrame: any = {
+    name: () => '',
+    url: () => 'http://example.local/app/list',
+    isDetached: () => false,
+    evaluate: async () => 1,
+    getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+    locator: () => ({ count: async () => 0 }),
+  };
+  const delayedSubFrame: any = {
+    name: () => 'sub-app-a',
+    url: () => 'http://example.local/sub/list',
+    isDetached: () => false,
+    evaluate: async () => (pollTicks >= 2 ? 12 : 0),
+    getByRole: () => ({
+      first: () => ({
+        isVisible: async () => pollTicks >= 2,
+        waitFor: async () => {},
+        isDisabled: async () => false,
+        evaluate: async () => {},
+        click: async () => {
+          subQueryClicked = true;
+        },
+      }),
+    }),
+    locator: () => ({ count: async () => 3 }),
+  };
+
+  const mockPage: any = {
+    mainFrame: () => mainFrame,
+    frames: () => [mainFrame, delayedSubFrame],
+    frame: ({ name }: { name: string }) => (name === 'sub-app-a' ? delayedSubFrame : null),
+    waitForTimeout: async () => {
+      pollTicks += 1;
+    },
+    evaluate: async () => 0,
+    waitForResponse: async () => ({ url: () => 'http://example.local/api/demo/page', status: () => 200 }),
+  };
+
+  const pageObj = new BaseMicroPage(mockPage);
+  const res = await pageObj.searchList(mainFrame, {}, /\/api\/demo\/page/, { timeout: 3000, settleMs: 0 });
+  assert.equal(subQueryClicked, true);
+  assert.equal(res.matched, true);
+  assert.equal(res.responseOk, true);
+  assert.equal(res.rowCount, 3);
 });
 
 await runTest('BaseMicroPage: subAppName keep-alive 作用域隔离 + 高危动作拦截 + 0 请求 SUSPECT_BUG 检测', async () => {
@@ -377,15 +489,12 @@ await runTest('BaseMicroPage: subAppName keep-alive 作用域隔离 + 高危动�
   };
   const pageObj = new BaseMicroPage(mockPage, undefined, undefined, { subAppName: 'sub-app-demo' });
 
-  // 1) micro-app[name="..."] 精确隔离
   const resolved: any = await pageObj.resolveScope();
   assert.equal(resolved.__scoped, 'sub-app-demo');
 
-  // 2) 高危按钮红线拦截
   await assert.rejects(() => pageObj.clickButton(mockPage, '提交'), /安全拦截/);
   await assert.rejects(() => pageObj.clickButton(mockPage, '删除'), /安全拦截/);
 
-  // 3) saveDraft 0 请求且无校验错误/无 toast -> 标 suspectBug=true，saved=false（绝不假绿）
   const mockFormScope: any = {
     getByRole: () => ({
       first: () => ({

@@ -50,6 +50,8 @@ fi
 
 cd "$WORK_DIR"
 export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
 export APP_AUTH_FILE="${APP_AUTH_FILE:-$WORK_DIR/.auth/app-auth.json}"
 
 if [[ -f "$APP_AUTH_FILE" ]]; then
