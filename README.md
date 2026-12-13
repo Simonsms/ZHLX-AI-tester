@@ -1,6 +1,6 @@
-# ZHLX-AI-tester（V1.1：DrissionPage 融合内核 + 纯内网 Web AI 自动化测试套件）
+# ZHLX-AI-tester（V1.2：DrissionPage 融合内核 + 模块化 Agent 工作流）
 
-> **版本基线**：`v1.0.0` 冻结为最初纯净底座；当前 `main` 已升版至 **V1.1（`v1.1.0`）**，正式合入经纯内网真机两轮验收通过的 [`poc-framework/`](./poc-framework/package.json)（TypeScript），吸收 [DrissionPage](https://github.com/g1879/DrissionPage) 三大核心工程精华（跨 Realm 强韧交互、UI+API 会话共享、本地 Chrome CDP 秒级热调试与极简 POM），同时规避其非商用许可限制并完整继承 V1.0 的 22 条微前端排坑纪律与防假绿红线。详见 [docs/drissionpage-poc-guide.md](./docs/drissionpage-poc-guide.md)。
+> **版本基线**：`v1.0.0` 为最初纯净底座、`v1.1.0` 合入 DrissionPage 融合内核；当前 `main` 已升版至 **V1.2（`v1.2.0`）**，正式合入经纯内网真实业务系统五轮迭代全绿验收的阶段 1.5 能力——WorkBuddy **1 领域专家 + 5 小颗粒 Skill**（适配 35B ≤150 行护栏）、`HybridSession` 真流量请求头优先嗅探与自动刷新、`SeedLedger` LIFO 逆序清理、按需懒加载 Midscene 局部视觉兜底插件（ADR-05）以及全缺陷（缺陷 1~7）闭环。详见 [docs/drissionpage-poc-guide.md](./docs/drissionpage-poc-guide.md)。
 
 面向纯内网离线桌面环境（如银河麒麟 V10 / Linux + 本机 Chrome + 私有化 OpenAI 兼容模型网关）的 **AI 辅助 Web UI 自动化测试套件**。
 
@@ -28,15 +28,15 @@ ZHLX-AI-tester/
 │   ├── architecture.md                              # 5 层技术栈与 ADR-01 ~ ADR-09 架构决策
 │   ├── microapp-pitfalls-playbook.md                # 企业微前端 22 大实测排坑手册（P1~P22）
 │   └── drissionpage-poc-guide.md                    # PoC 选型调研、架构融合与 6 项现场验收指南
-├── poc-framework/                                   # [V1.1 合入] DrissionPage 精华 + Playwright TS 封装层（11/11 离线自检）
-│   ├── core/                                        # MicroAppDriver / HybridSession / CDP Fixtures
-│   ├── components/                                  # ElementPlusAdapter（Teleport/只读下拉/自错隔离/双通道 Toast）
-│   ├── pages/                                       # BaseMicroPage 极简 POM 基类 + DemoEntityPage 样板
+├── poc-framework/                                   # [V1.1+] DrissionPage 精华 + Playwright TS 封装层（18/18 离线自检）
+│   ├── core/                                        # MicroAppDriver / HybridSession(四通道嗅探) / SeedLedger / VisualFallback / CDP Fixtures
+│   ├── components/                                  # ElementPlusAdapter（Teleport/只读下拉/防分页器与跨字段假绿/双通道 Toast）
+│   ├── pages/                                       # BaseMicroPage 极简 POM 基类 + DemoEntityPage（含 API Seed 提速样板）
 │   ├── tests/                                       # auth.setup.ts + 6 项现场验收 poc-verify.spec.ts
-│   └── test/selftest.ts                             # 零浏览器/零网络离线单元测试 + 脱敏扫描
+│   └── test/selftest.ts                             # 零浏览器/零网络离线单元测试 + 35B 护栏与脱敏扫描
 ├── pilot-kit/
 │   ├── 00-测试同事快速上手手册.md                     # 测试同事一键装机与填空卡片手册
-│   ├── init.sh                                      # 自动探测 Node/浏览器 + 无损合并 MCP/Skill 初始化脚本
+│   ├── init.sh                                      # 自动探测 Node/浏览器 + 无损合并 MCP/全量 Skill 初始化脚本
 │   ├── save-auth.sh                                 # 一键保存双通道免登录态（cookies + storage）
 │   ├── run-test.sh                                  # 一键运行 --repeat-each 0 算力回归脚本
 │   └── cases/                                       # 人工冻结核心断言与脚本映射台账模板
@@ -46,7 +46,8 @@ ZHLX-AI-tester/
 │   └── day2_smoke_chrome.mjs                        # 10 秒本机 Chrome 驱动最小冒烟脚本
 ├── workbuddy/
 │   ├── mcp.example.json                             # WorkBuddy 离线 Playwright MCP 配置模板
-│   └── skills/enterprise-web-e2e/SKILL.md           # WorkBuddy 团队共享技能 v1.1（可直接导入）
+│   ├── experts/web-e2e-qa-expert/                   # WorkBuddy 领域专家包（固化红线 + 5 小 Skill 路由 + MCP 点名避坑）
+│   └── skills/                                      # v1.2 模块化技能族（总入口 + 5 个 ≤100 行按需子技能，适配 35B 护栏）
 └── reusable-kit/                                    # 零依赖核心零件库（13/13 离线自检通过）
     ├── package.json
     ├── README.md
@@ -130,6 +131,6 @@ APP_PASS="<test-password>" \
 ## 演进规划
 
 - **V1.0（`v1.0.0` 历史基线）**：WorkBuddy + Playwright 离线闭环、22 大排坑 Helper、双通道免重登标配（`save-auth.mjs` + `ensureAppLoggedIn`）、`reusable-kit/` 零件库（13/13 离线自检）、读写 P0 实测模板、团队 `SKILL.md` v1.1 与 `pilot-kit/` 试点脚手架。
-- **V1.1（`v1.1.0` 当前主干基线）**：正式合入经纯内网两轮实测验收的 `poc-framework/`（CDP 热接管免疫 `NO_PROXY`、跨 Realm `safeClick/safeFill`、`HybridSession` 全通道共享会话、`ElementPlusAdapter` 同 Frame 双作用域 Teleport 下拉与防分页器/跨字段假绿护栏、`BaseMicroPage` 子 frame 延迟挂载防抖，11/11 离线自检 + 真实 Chromium DOM 5/5 回归）。
-- **V1.2 / 阶段 1.5（Agent 工作流提效演进）**：WorkBuddy 1 专家 + 5 小颗粒 Skill 拆分（双轨 Codegen/CLI + 需求-界面差异表 + 2 轮受控自愈 + 5 维性能体检）、`HybridSession` 被动请求头嗅探 + `SeedLedger` 逆序清理、按需懒加载 Midscene 局部视觉兜底插件。
-- **V2.0（三支柱平台化）**：对齐 **「01 统一 LLM 网关 + 02 测试专用 Hybrid QA-RAG（轻量 UI-API 图谱 + 内网 Embedding & Reranker）+ 03 业务级测试 MCP Server（Streamable HTTP/SSE + 异步队列长轮询 + 离线双层归因与 AST 断言锁）」**，向团队多人与 CI 开放共享服务。
+- **V1.1（`v1.1.0` 历史基线）**：正式合入经纯内网实测验收的 `poc-framework/`（CDP 热接管免疫 `NO_PROXY`、跨 Realm `safeClick/safeFill`、`HybridSession`、`ElementPlusAdapter` 防分页器/跨字段假绿、`BaseMicroPage` 子 frame 延迟挂载防抖）。
+- **V1.2（`v1.2.0` 当前主干基线）**：完成真实内网系统五轮实测全绿收口（缺陷 1~7 全闭环、0 失败 0 假绿）：WorkBuddy 1 专家 + 5 小颗粒 Skill 拆分（双轨 Codegen/CLI + 需求-界面差异表 + 2 轮受控自愈 + 5 维性能体检）、`HybridSession` 真流量 `request-header` 自动刷新 + `waitForCapturedAuth`、`SeedLedger` LIFO 逆序清理、内网域名 `NO_PROXY` 豁免、按需懒加载 Midscene 局部视觉兜底插件（13/13 + 18/18 离线自检通过）。
+- **V2.0（阶段 2 三支柱平台化）**：对齐 **「01 统一 LLM 网关 + 02 测试专用 Hybrid QA-RAG（轻量 UI-API 图谱 + 内网 Embedding & Reranker）+ 03 业务级测试 MCP Server（Streamable HTTP/SSE + 异步队列长轮询 + 离线双层归因与 AST 断言锁）」**，向团队多人与 CI 开放共享服务。

@@ -10,11 +10,24 @@ import { fileURLToPath } from 'node:url';
 import { MicroAppDriver } from '../core/micro-app-driver.ts';
 import {
   HybridSession,
+  PassiveHeaderSniffer,
+  maskSecretFingerprint,
   normalizeTokenValue,
   extractBrowserAuth,
   buildAuthHeaders,
 } from '../core/hybrid-api.ts';
-import { resolveCdpTargetPage, ensureLocalNoProxy } from '../core/cdp-helper.ts';
+import {
+  SeedLedger,
+  parseCurlToSeedSpec,
+  extractApiStepsFromHar,
+} from '../core/seed-ledger.ts';
+import { VisualFallbackAdapter } from '../core/visual-fallback.ts';
+import {
+  resolveCdpTargetPage,
+  ensureLocalNoProxy,
+  ensureNoProxyHosts,
+  extractNoProxyHost,
+} from '../core/cdp-helper.ts';
 import {
   ElementPlusAdapter,
   buildSelectCandidates,
@@ -295,12 +308,22 @@ await runTest('CDP Helper: 精准路由标签页匹配 + ensureLocalNoProxy 防�
   assert.equal(hit2.page, other);
   assert.equal(hit2.matchedBy, 'first-http-page');
 
-  const envStub: Record<string, string | undefined> = { NO_PROXY: '.corp.local' };
+  const envStub: Record<string, string | undefined> = {
+    NO_PROXY: '.corp.local',
+    APP_NO_PROXY_DOMAINS: '.intranet.example,100.64.0.10',
+  };
   assert.equal(ensureLocalNoProxy('http://127.0.0.1:9222', envStub), true);
   assert.ok(envStub.NO_PROXY?.includes('127.0.0.1'));
   assert.ok(envStub.NO_PROXY?.includes('localhost'));
   assert.ok(envStub.NO_PROXY?.includes('.corp.local'));
   assert.equal(ensureLocalNoProxy('http://remote.example:9222', envStub), false);
+
+  assert.equal(extractNoProxyHost('https://portal.demo.local:8443/app'), 'portal.demo.local');
+  const ensured = ensureNoProxyHosts(['https://portal.demo.local:8443/app', 'http://127.0.0.1:9222'], envStub);
+  assert.ok(ensured.includes('portal.demo.local'));
+  assert.ok(ensured.includes('.intranet.example'));
+  assert.ok(ensured.includes('100.64.0.10'));
+  assert.ok(envStub.no_proxy?.includes('portal.demo.local'));
 });
 
 await runTest('ElementPlusAdapter (缺陷 1 回归): 子 Frame（含 .page() 方法）严禁跨 frame 跳主文档 + 同 frame Teleport 命中', async () => {
@@ -597,17 +620,549 @@ await runTest('BaseMicroPage: subAppName keep-alive 作用域隔离 + 高危动�
   assert.equal(draftRes.suspectBug, true);
 });
 
-await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描', () => {
+await runTest('HybridSession (阶段 1.5 四通道嗅探): page.on(request) 补盲内存态 Token + 自定义租户头 + 脱敏指纹 + 释放解绑', async () => {
+  const fp = maskSecretFingerprint('secret-in-memory-jwt-999');
+  assert.match(fp, /^len=24,sha256:[a-f0-9]{8}$/);
+  assert.equal(fp.includes('secret-in-memory'), false);
+  assert.equal(maskSecretFingerprint(''), 'none');
+
+  let requestHandler: ((req: any) => void) | null = null;
+  let offCalled = false;
+  const memoryOnlyPage: any = {
+    url: () => 'http://example.local/app/dashboard',
+    evaluate: async () => ({ raw: '', source: 'none' }),
+    context: () => ({ cookies: async () => [] }),
+    on: (ev: string, fn: any) => {
+      if (ev === 'request') requestHandler = fn;
+    },
+    off: (ev: string, fn: any) => {
+      if (ev === 'request' && fn === requestHandler) offCalled = true;
+    },
+  };
+
+  let capturedHeaders: Record<string, string> = {};
+  const mockFactory = {
+    newContext: async (opts: any) => {
+      capturedHeaders = opts.extraHTTPHeaders || {};
+      return {
+        get: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        post: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        put: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        delete: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        dispose: async () => {},
+      } as any;
+    },
+  };
+
+  const session = new HybridSession(memoryOnlyPage, mockFactory);
+  assert.ok(requestHandler, '构造 HybridSession 时应自动挂载 page.on(request)');
+
+  // 静态图片请求应被忽略
+  (requestHandler as any)({
+    url: () => 'http://example.local/assets/logo.png',
+    resourceType: () => 'image',
+    headers: () => ({ authorization: 'Bearer wrong-static-token' }),
+  });
+
+  // OAuth2 登录换票阶段的 Basic 凭据必须忽略，严禁覆盖真实用户 Bearer Token
+  (requestHandler as any)({
+    url: () => 'http://example.local/api/auth/oauth2/token',
+    resourceType: () => 'xhr',
+    headers: () => ({ authorization: 'Basic Y2xpZW50OnNlY3JldA==' }),
+  });
+  assert.equal(Boolean((await session.refreshAuth()).token), false);
+
+  // 业务 XHR 携带仅驻留内存的 Bearer Token 与 tenant-id / x-org-id
+  (requestHandler as any)({
+    url: () => 'http://example.local/api/demo/list',
+    resourceType: () => 'xhr',
+    headers: () => ({
+      authorization: 'Bearer mem-pinia-token-888',
+      'tenant-id': 'tenant-demo-01',
+      'x-org-id': 'org-09',
+    }),
+  });
+
+  // 即使 sessionStorage 同时存在非 API 的前端 UI token，真流量捕获到的 authorization 必须优先胜出
+  const dualSourcePage: any = {
+    ...memoryOnlyPage,
+    evaluate: async () => ({ raw: '"ui-non-api-wrapper-token"', source: 'sessionStorage:ui:token' }),
+  };
+  const preSniffer = new PassiveHeaderSniffer(dualSourcePage);
+  preSniffer.ingestHeaders(
+    { authorization: 'Bearer real-gateway-uuid-777', 'tenant-id': '1' },
+    'http://example.local/api/user/info',
+  );
+  const preAuth = await extractBrowserAuth(dualSourcePage, {}, preSniffer.snapshot());
+  assert.equal(preAuth.token, 'real-gateway-uuid-777');
+  assert.equal(preAuth.tokenSource, 'request-header:authorization');
+  assert.equal(preAuth.extraCapturedHeaders['tenant-id'], '1');
+
+  const auth = await session.refreshAuth();
+  assert.equal(auth.token, 'mem-pinia-token-888');
+  assert.equal(auth.tokenSource, 'request-header:authorization');
+  assert.equal(capturedHeaders.Authorization, 'Bearer mem-pinia-token-888');
+  assert.equal(capturedHeaders['tenant-id'], 'tenant-demo-01');
+  assert.equal(capturedHeaders['x-org-id'], 'org-09');
+
+  const summary = session.getAuthSummary();
+  assert.equal(summary.hasToken, true);
+  assert.equal(summary.passiveCaptureCount, 1);
+  assert.ok(summary.capturedHeaderNames.includes('tenant-id'));
+  assert.equal(summary.tokenFingerprint.includes('mem-pinia-token'), false);
+
+  const sniffer = new PassiveHeaderSniffer(memoryOnlyPage);
+  sniffer.ingestHeaders({ 'X-Token': 'direct-x-token', 'X-Tenant-Id': 't2' }, 'http://example.local/api/a');
+  assert.equal(sniffer.snapshot().token, 'direct-x-token');
+
+  await session.dispose();
+  assert.equal(offCalled, true, 'dispose() 必须解绑 page.off(request) 防止监听泄漏');
+});
+
+await runTest('ElementPlusAdapter (缺陷 6 回归): 300ms 退场动画轮询收起 + 真卡死仍返回 false 绝不假绿', async () => {
+  // 1) 模拟 3 次轮询（~300ms 过渡动画）后才收起的弹层
+  let ticks = 0;
+  let clicked = false;
+  const animPage: any = {
+    url: () => 'http://example.local/app/create',
+    mainFrame: () => ({}),
+    evaluate: async () => 0,
+    waitForTimeout: async () => {
+      ticks += 1;
+    },
+    locator: (sel: string) => {
+      if (sel.includes('form-item')) {
+        return {
+          first: () => ({
+            isVisible: async () => true,
+            waitFor: async () => {},
+            isDisabled: async () => false,
+            evaluate: async () => {},
+            click: async () => {},
+          }),
+        };
+      }
+      if (sel.includes('el-select-dropdown__item')) {
+        const isOpen = () => !clicked || ticks < 3;
+        return {
+          filter: () => ({
+            first: () => ({
+              isVisible: async () => isOpen(),
+              waitFor: async () => {},
+              isDisabled: async () => false,
+              evaluate: async () => ({ hidden: !isOpen(), ariaHiddenResidue: false }),
+              innerText: async () => '延迟动画选项',
+              click: async () => {
+                clicked = true;
+              },
+            }),
+          }),
+          first: () => ({ isVisible: async () => isOpen() }),
+        };
+      }
+      return { first: () => ({ isVisible: async () => false }) };
+    },
+  };
+  const epAnim = new ElementPlusAdapter(animPage);
+  const resAnim = await epAnim.selectOption(animPage, '所属组织', '延迟动画选项', { closeTimeoutMs: 1_000 });
+  assert.equal(resAnim.pickedText, '延迟动画选项');
+  assert.equal(resAnim.popperClosed, true, '300ms 动画结束后应通过轮询判定收起');
+  assert.ok(ticks >= 3);
+
+  // 2) 模拟真卡死不收起的弹层（始终 aria-hidden="false" 且可见），必须诚实返回 popperClosed=false
+  const stuckPage: any = {
+    ...animPage,
+    waitForTimeout: async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    },
+    locator: (sel: string) => {
+      if (sel.includes('form-item')) {
+        return {
+          first: () => ({
+            isVisible: async () => true,
+            waitFor: async () => {},
+            isDisabled: async () => false,
+            evaluate: async () => {},
+            click: async () => {},
+          }),
+        };
+      }
+      if (sel.includes('el-select-dropdown__item')) {
+        return {
+          filter: () => ({
+            first: () => ({
+              isVisible: async () => true,
+              waitFor: async () => {},
+              isDisabled: async () => false,
+              evaluate: async () => ({ hidden: false, ariaHiddenResidue: false }),
+              innerText: async () => '卡死选项',
+              click: async () => {},
+            }),
+          }),
+          first: () => ({ isVisible: async () => true }),
+        };
+      }
+      return { first: () => ({ isVisible: async () => false }) };
+    },
+  };
+  const epStuck = new ElementPlusAdapter(stuckPage);
+  const resStuck = await epStuck.selectOption(stuckPage, '所属组织', '卡死选项', { closeTimeoutMs: 420 });
+  assert.equal(resStuck.popperClosed, false, '真卡死未收起时严禁假绿');
+});
+
+await runTest('BaseMicroPage (缺陷 5 回归): 子应用延迟挂载期间 probeSelect 持续轮询直至识别 input-not-select', async () => {
+  let mountTicks = 0;
+  const delayedInputPage: any = {
+    url: () => 'http://example.local/app/list',
+    mainFrame: () => ({}),
+    frames: () => [],
+    evaluate: async () => 0,
+    waitForTimeout: async () => {
+      mountTicks += 1;
+    },
+    locator: (sel: string) => {
+      const isInputProbe = sel.includes(' | ') && sel.includes('el-input');
+      return {
+        first: () => ({
+          isVisible: async () => isInputProbe && mountTicks >= 3,
+        }),
+      };
+    },
+  };
+  const bmp = new BaseMicroPage(delayedInputPage);
+  const probe = await bmp.probeSelect(delayedInputPage, '仓库编号', { timeoutMs: 2_000, intervalMs: 10 });
+  assert.equal(probe.found, false);
+  assert.equal(probe.detectedKind, 'input-not-select');
+  assert.equal(mountTicks, 3, '命中 input-not-select 后应立即提前返回，不空耗剩余超时');
+});
+
+await runTest('SeedLedger (阶段 1.5 造数与清理): AUTO_ 护栏 + LIFO 逆序回滚 + cURL/HAR 脱敏解析', async () => {
+  const ops: string[] = [];
+  const mockClient: any = {
+    postJson: async (ep: string, payload: any) => {
+      ops.push(`POST:${ep}`);
+      const id = ep.includes('child') ? 'child-2' : 'parent-1';
+      return { ok: true, status: 200, url: ep, data: { data: { id } }, rawText: '', response: {} as any };
+    },
+    safeDeleteAutoRecord: async (ep: string, label: string) => {
+      if (!label.startsWith('AUTO_')) throw new Error('安全拦截');
+      ops.push(`DELETE:${ep}:${label}`);
+      return { ok: true, status: 200, url: ep, data: { ok: true }, rawText: '', response: {} as any };
+    },
+  };
+
+  const ledger = new SeedLedger(mockClient);
+  assert.throws(
+    () =>
+      ledger.track({
+        entityType: 'order',
+        recordNameOrCode: '生产订单_001',
+        deleteEndpoint: '/api/order/1',
+      }),
+    /安全拦截/,
+  );
+
+  await ledger.seedAndTrack({
+    entityType: 'parent',
+    createEndpoint: '/api/parent/create',
+    payload: { name: 'AUTO_WB_PARENT' },
+    recordNameOrCode: 'AUTO_WB_PARENT',
+    extractId: (res: any) => res.data.data.id,
+    buildDeleteEndpoint: (id) => `/api/parent/${id}`,
+  });
+  await ledger.seedAndTrack({
+    entityType: 'child',
+    createEndpoint: '/api/child/create',
+    payload: { name: 'AUTO_WB_CHILD' },
+    recordNameOrCode: 'AUTO_WB_CHILD',
+    extractId: (res: any) => res.data.data.id,
+    buildDeleteEndpoint: (id) => `/api/child/${id}`,
+  });
+  assert.equal(ledger.list().length, 2);
+
+  const rollback = await ledger.rollbackAll();
+  assert.equal(rollback.total, 2);
+  assert.equal(rollback.succeeded, 2);
+  assert.equal(rollback.failed, 0);
+  // 严格 LIFO：先删 child-2，再删 parent-1
+  assert.deepEqual(ops.slice(2), [
+    'DELETE:/api/child/child-2:AUTO_WB_CHILD',
+    'DELETE:/api/parent/parent-1:AUTO_WB_PARENT',
+  ]);
+  assert.equal(ledger.formatPendingSummary(), 'empty');
+
+  const curl = `curl 'http://example.local/api/demo/draft?v=1' -H 'Authorization: Bearer secret-xyz' -H 'Cookie: sid=1' -H 'X-Tenant-Id: t01' --data-raw '{"code":"AUTO_WB_1"}'`;
+  const parsedCurl = parseCurlToSeedSpec(curl);
+  assert.equal(parsedCurl.method, 'POST');
+  assert.equal(parsedCurl.endpoint, '/api/demo/draft?v=1');
+  assert.deepEqual(parsedCurl.payload, { code: 'AUTO_WB_1' });
+  assert.equal(parsedCurl.safeHeaders['X-Tenant-Id'], 't01');
+  assert.equal('Authorization' in parsedCurl.safeHeaders, false);
+  assert.ok(parsedCurl.strippedSensitiveHeaders.includes('Authorization'));
+  assert.ok(parsedCurl.strippedSensitiveHeaders.includes('Cookie'));
+
+  const harSteps = extractApiStepsFromHar({
+    log: {
+      entries: [
+        { request: { method: 'GET', url: 'http://example.local/api/demo/list', headers: [] } },
+        {
+          request: {
+            method: 'POST',
+            url: 'http://example.local/api/demo/save',
+            headers: [
+              { name: 'Authorization', value: 'Bearer secret-har' },
+              { name: 'X-Tenant-Id', value: 't02' },
+            ],
+            postData: { text: '{"name":"AUTO_WB_HAR"}' },
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(harSteps.length, 1);
+  assert.equal(harSteps[0].endpoint, '/api/demo/save');
+  assert.equal('Authorization' in harSteps[0].safeHeaders, false);
+  assert.equal(harSteps[0].safeHeaders['X-Tenant-Id'], 't02');
+});
+
+await runTest('VisualFallbackAdapter (阶段 1.5 ADR-05): 默认关闭 0 开销 + 高危拦截 + 静态缓存/动态禁缓存 + 指纹去重 + 重试与预算熔断', async () => {
+  const clickedCoords: Array<[number, number]> = [];
+  const factoryCalls: Array<{ cache: unknown; replanningCycleLimit: number }> = [];
+  let locateInvokeCount = 0;
+  let queryInvokeCount = 0;
+
+  const mockPage: any = {
+    url: () => 'http://example.local/app/canvas-report',
+    waitForTimeout: async () => {},
+    waitForResponse: async () => ({ url: () => 'http://example.local/api/chart/export', status: () => 200 }),
+    mouse: {
+      click: async (x: number, y: number) => {
+        clickedCoords.push([x, y]);
+      },
+    },
+  };
+
+  // 1) 默认关闭时 0 模块加载，直接报错提示
+  const disabledAdapter = new VisualFallbackAdapter(mockPage, { enabled: false });
+  await assert.rejects(() => disabledAdapter.visualLocateClick('图表刷新图标'), /未启用/);
+  assert.equal(disabledAdapter.getMetrics().calls, 0);
+
+  // 2) 启用并注入 mock agentFactory 验证全部护栏
+  const adapter = new VisualFallbackAdapter(mockPage, {
+    enabled: true,
+    cacheId: 'canvas-spec',
+    cacheStrategy: 'read-write',
+    maxRetries: 20, // 必须被硬封顶到 2
+    maxCallsPerTest: 3,
+    agentFactory: async (_p, opts) => {
+      factoryCalls.push({ cache: opts.cache, replanningCycleLimit: opts.replanningCycleLimit });
+      return {
+        aiLocate: async () => {
+          locateInvokeCount += 1;
+          return { center: [320, 180] };
+        },
+        aiQuery: async () => {
+          queryInvokeCount += 1;
+          return '  88.5%  ';
+        },
+        destroy: async () => {},
+      };
+    },
+  });
+
+  // 高危文案必须直接安全拦截（不消耗视觉预算）
+  await assert.rejects(() => adapter.visualLocateClick('点击底部提交按钮'), /安全拦截/);
+  assert.equal(adapter.getMetrics().calls, 0);
+
+  // 首次 locate：启用静态缓存、replanningCycleLimit 硬压为 2、经 Playwright mouse.click 点击并校验 API
+  const r1 = await adapter.visualLocateClick('右上角图表刷新图标', { waitApiPattern: /\/api\/chart\/export/ });
+  assert.deepEqual(r1.center, [320, 180]);
+  assert.equal(r1.dedupReused, false);
+  assert.equal(r1.apiMatched, true);
+  assert.equal(r1.apiStatus, 200);
+  assert.deepEqual(clickedCoords[0], [320, 180]);
+  assert.equal(factoryCalls[0].replanningCycleLimit, 2);
+  assert.deepEqual(factoryCalls[0].cache, { strategy: 'read-write', id: 'canvas-spec' });
+
+  // 同 URL + 同描述二次 locate：命中状态指纹去重，不重复调 VLM！
+  const r2 = await adapter.visualLocateClick('右上角图表刷新图标');
+  assert.equal(r2.dedupReused, true);
+  assert.equal(locateInvokeCount, 1);
+
+  // 动态 visualQuery：强制 cache: false 独立 Agent + sanitize 清洗
+  const q1 = await adapter.visualQuery<string>('读取柱状图达成率数值', {
+    sanitize: (raw) => String(raw).replace(/[^0-9.%]/g, ''),
+  });
+  assert.equal(q1.value, '88.5%');
+  assert.equal(factoryCalls[1].cache, false);
+  assert.equal(queryInvokeCount, 1);
+
+  // 第 3 次视觉调用（不同 prompt）命中上限，第 4 次触发预算熔断
+  await adapter.visualQuery('读取折线图峰值');
+  await assert.rejects(() => adapter.visualQuery('读取第4个指标'), /预算熔断/);
+
+  const metrics = adapter.getMetrics();
+  assert.equal(metrics.calls, 3);
+  assert.equal(metrics.dedupHits, 1);
+  assert.equal(metrics.maxRetries, 2);
+  await adapter.destroy();
+});
+
+await runTest('WorkBuddy 专家与 5 小颗粒 Skill (阶段 1.5): 目录完整性 + ≤100 行 35B 上下文护栏 + 全量脱敏扫描', () => {
+  const repoRoot = path.resolve(POC_ROOT, '..');
+  const expectedFiles: Array<{ rel: string; maxLines: number }> = [
+    { rel: 'workbuddy/experts/web-e2e-qa-expert/EXPERT.md', maxLines: 80 },
+    { rel: 'workbuddy/experts/web-e2e-qa-expert/README.md', maxLines: 60 },
+    { rel: 'workbuddy/skills/enterprise-web-e2e/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-explore-plan/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-gen-spec/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-run-verify/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-heal-triage/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-perf-diagnose/SKILL.md', maxLines: 80 },
+    { rel: 'workbuddy/skills/web-e2e-perf-diagnose/causes.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-perf-diagnose/examples.md', maxLines: 55 },
+  ];
+  const forbiddenRe = new RegExp(
+    ['ne' + 'xp', 'build' + 'item', 'resource/' + 'item', 'mat' + 'Warehouse', 'mat' + 'Department', 'zhlx-' + 'ui', 'zhlx-' + 'llm', '推送B' + 'IP'].join('|'),
+    'i',
+  );
+  for (const item of expectedFiles) {
+    const full = path.join(repoRoot, item.rel);
+    assert.equal(fs.existsSync(full), true, `缺失 WorkBuddy 交付文件: ${item.rel}`);
+    const content = fs.readFileSync(full, 'utf8');
+    const lines = content.split(/\r?\n/).length;
+    assert.ok(lines <= item.maxLines, `${item.rel} 行数 ${lines} 超出 35B 护栏上限 ${item.maxLines}`);
+    assert.equal(forbiddenRe.test(content), false, `WorkBuddy 文件命中未脱敏标识: ${item.rel}`);
+  }
+  const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
+  assert.match(gitignore, /^node_modules$/m, '.gitignore 须使用无尾斜杠的 node_modules 以同时忽略 Linux 软链与目录');
+  assert.match(gitignore, /^\.auth\/$/m, '.gitignore 须屏蔽 .auth/ 敏感目录');
+  assert.match(gitignore, /^midscene_run\/$/m, '.gitignore 须屏蔽 midscene_run/');
+});
+
+await runTest('HybridSession (缺陷 7 回归): 初始过早快照后捕获到真流量 XHR 时自动刷新上下文与实时摘要', async () => {
+  let reqHandler: ((req: any) => void) | null = null;
+  let contextBuildCount = 0;
+  let lastBuiltHeaders: Record<string, string> = {};
+  let waitTicks = 0;
+
+  const lateXhrPage: any = {
+    url: () => 'http://example.local/home',
+    evaluate: async () => ({ raw: '"stale-ui-storage-token"', source: 'sessionStorage:ui:token' }),
+    context: () => ({ cookies: async () => [{ name: 'sid', value: '1' }] }),
+    on: (ev: string, fn: any) => {
+      if (ev === 'request') reqHandler = fn;
+    },
+    off: () => {},
+    waitForTimeout: async () => {
+      waitTicks += 1;
+      // 模拟 SPA 在 domcontentloaded 后第 2 个 tick 才发出首条携带真 authorization + tenant-id 的 XHR
+      if (waitTicks === 2 && reqHandler) {
+        reqHandler({
+          url: () => 'http://example.local/api/user/info',
+          resourceType: () => 'xhr',
+          headers: () => ({
+            authorization: 'Bearer live-gateway-uuid-999',
+            'tenant-id': 'tenant-live-01',
+          }),
+        });
+      }
+    },
+  };
+
+  const mockFactory = {
+    newContext: async (opts: any) => {
+      contextBuildCount += 1;
+      lastBuiltHeaders = opts.extraHTTPHeaders || {};
+      return {
+        get: async (ep: string) => ({
+          ok: () => true,
+          status: () => 200,
+          url: () => `http://example.local${ep}`,
+          text: async () => '{"ok":true}',
+        }),
+        post: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        put: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        delete: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        dispose: async () => {},
+      } as any;
+    },
+  };
+
+  // 1) createHybridSession 首次 eager refreshAuth 时尚未有 XHR → 暂落 sessionStorage
+  const session = new HybridSession(lateXhrPage, mockFactory);
+  await session.refreshAuth();
+  assert.equal(contextBuildCount, 1);
+  assert.equal(session.getAuthSummary().tokenSource, 'sessionStorage:ui:token');
+  assert.equal(lastBuiltHeaders.Authorization, 'Bearer stale-ui-storage-token');
+
+  // 2) waitForCapturedAuth 短等待 SPA 首条 XHR 发出后自动刷新，立即切到 request-header:authorization + tenant-id
+  await session.waitForCapturedAuth({ timeoutMs: 1_000, intervalMs: 10 });
+  const summaryAfterWait = session.getAuthSummary();
+  assert.equal(summaryAfterWait.tokenSource, 'request-header:authorization');
+  assert.ok(summaryAfterWait.capturedHeaderNames.includes('tenant-id'));
+  assert.equal(summaryAfterWait.passiveCaptureCount, 1);
+  assert.equal(contextBuildCount, 2);
+  assert.equal(lastBuiltHeaders.Authorization, 'Bearer live-gateway-uuid-999');
+  assert.equal(lastBuiltHeaders['tenant-id'], 'tenant-live-01');
+
+  // 3) 后续又有新 XHR 刷新了 Token（未显式调 refreshAuth）→ getAuthSummary 实时可见，且 getJson 的 ensureContext 自动重建上下文
+  (reqHandler as any)({
+    url: () => 'http://example.local/api/org/list',
+    resourceType: () => 'xhr',
+    headers: () => ({
+      authorization: 'Bearer rotated-gateway-uuid-002',
+      'tenant-id': 'tenant-live-02',
+    }),
+  });
+  const liveSummary = session.getAuthSummary();
+  assert.equal(liveSummary.tokenSource, 'request-header:authorization');
+  assert.equal(liveSummary.passiveCaptureCount, 2);
+  assert.notEqual(liveSummary.tokenFingerprint, summaryAfterWait.tokenFingerprint);
+
+  await session.getJson('/api/health');
+  assert.equal(contextBuildCount, 3, 'ensureContext 应在 sniffer 捕获新流量后自动刷新底层 APIRequestContext');
+  assert.equal(lastBuiltHeaders.Authorization, 'Bearer rotated-gateway-uuid-002');
+  assert.equal(lastBuiltHeaders['tenant-id'], 'tenant-live-02');
+  await session.dispose();
+});
+
+await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描（对齐 .gitignore 跳过运行期产物）', () => {
+  const SKIP_DIRS = new Set([
+    '.git',
+    'node_modules',
+    'playwright-report',
+    'test-results',
+    '.auth',
+    'reports',
+    'evidence',
+    'midscene_run',
+    '.midscene',
+    '__pycache__',
+    '.vscode',
+    '.idea',
+  ]);
+  const isIgnoredRuntimeFile = (name: string): boolean => {
+    if (name === '.env' || (name.startsWith('.env.') && name !== '.env.example')) return true;
+    return /^(?:auth\.json|batch-result\.json|results_.*\.json|raw_recorded\.spec\..*|.*(?:auth-session|storageState|session-storage).*\.json)$|\.(?:log|png|jpe?g|webp|webm|mp4|tar\.gz|tgz|zip)$/i.test(
+      name,
+    );
+  };
   const walk = (dir: string): string[] => {
     const out: string[] = [];
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (['node_modules', 'playwright-report', 'test-results'].includes(ent.name)) continue;
+      if (SKIP_DIRS.has(ent.name)) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) out.push(...walk(full));
-      else out.push(full);
+      else if (!isIgnoredRuntimeFile(ent.name)) out.push(full);
     }
     return out;
   };
+  assert.equal(isIgnoredRuntimeFile('.env'), true);
+  assert.equal(isIgnoredRuntimeFile('.env.example'), false);
+  assert.equal(isIgnoredRuntimeFile('results_20261213.json'), true);
+  assert.equal(isIgnoredRuntimeFile('hybrid-api.ts'), false);
+
   const files = walk(POC_ROOT);
   const forbidden = [
     {

@@ -1,5 +1,5 @@
-# Dependencies & local offline bundles
-node_modules/
+# Dependencies & local offline bundles (no trailing slash so Linux symlinks are also ignored)
+node_modules
 *.tar.gz
 *.tgz
 *.zip
@@ -21,6 +21,8 @@ auth.json
 # Test artifacts, reports & screenshots (may contain internal watermarks)
 playwright-report/
 test-results/
+midscene_run/
+.midscene/
 reports/
 evidence/
 *.png

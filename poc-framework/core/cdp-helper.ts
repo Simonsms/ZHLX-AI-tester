@@ -1,9 +1,10 @@
 /**
- * CDP 本地已打开 Chrome 接管辅助（无 Playwright 运行时 import，便于零依赖离线单测）
+ * CDP 本地已打开 Chrome 接管与代理豁免辅助（无 Playwright 运行时 import，便于零依赖离线单测）
  *
- * 借鉴 DrissionPage“直连已打开浏览器秒级热调试”体验，同时补齐内网实测发现的两大关键护栏：
- *   1. 自动免疫代理拦截：当 cdpUrl 指向 127.0.0.1 / localhost 时，自动补齐 NO_PROXY/no_proxy，
- *      防止宿主机配置了 http_proxy 导致 connectOverCDP 返回 404/502；
+ * 借鉴 DrissionPage“直连已打开浏览器秒级热调试”体验，同时补齐内网实测发现的关键护栏：
+ *   1. 自动免疫代理拦截：不仅豁免 127.0.0.1 / localhost 防止 connectOverCDP 返回 404/502，
+ *      还通过 ensureNoProxyHosts 自动把 APP_BASE_URL / API_BASE_URL 域名与 APP_NO_PROXY_DOMAINS 并入 NO_PROXY，
+ *      避免沙箱代理对内网业务域名返回 502 Bad Gateway；
  *   2. 精准匹配活跃业务标签页（不盲取 about:blank 的 pages()[0]），且断开时绝不关闭用户 Chrome。
  */
 import type { Browser, BrowserContext, Page } from '@playwright/test';
@@ -18,6 +19,62 @@ export interface CdpAttachResult {
   context: BrowserContext;
   page: Page;
   matchedBy: 'target-route' | 'url-pattern' | 'first-http-page' | 'first-page' | 'new-page';
+}
+
+/** 从完整 URL、域名、通配后缀（.example.local）或 IP 中提取可用于 NO_PROXY 的规范主机名 */
+export function extractNoProxyHost(urlOrHost: string): string {
+  const raw = String(urlOrHost || '').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw) || /^wss?:\/\//i.test(raw)) {
+    try {
+      return new URL(raw).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+  // 去掉可选路径/端口，保留主机名或 .domain 后缀
+  const cleaned = raw.replace(/^\\+/, '').split('/')[0].split(':')[0].trim().toLowerCase();
+  if (!cleaned || /[\s,]/.test(cleaned)) return '';
+  return cleaned;
+}
+
+/**
+ * 将本地环回地址（127.0.0.1 / localhost）、目标业务 URL 域名以及环境变量 APP_NO_PROXY_DOMAINS（逗号分隔）
+ * 无损合并进 NO_PROXY 与 no_proxy，免疫企业/沙箱代理劫持本地 CDP 或内网业务域名返回 404/502。
+ */
+export function ensureNoProxyHosts(
+  targets: Array<string | undefined | null> = [],
+  envObj: Record<string, string | undefined> = process.env,
+): string[] {
+  const envExtra = String(envObj.APP_NO_PROXY_DOMAINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const required: string[] = ['127.0.0.1', 'localhost'];
+  for (const item of [...targets, ...envExtra]) {
+    if (!item) continue;
+    const host = extractNoProxyHost(item);
+    if (host && !required.includes(host)) {
+      required.push(host);
+    }
+  }
+
+  const mergeList = (existing?: string): string => {
+    const items = String(existing || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (let i = required.length - 1; i >= 0; i--) {
+      const r = required[i];
+      if (!items.includes(r)) items.unshift(r);
+    }
+    return items.join(',');
+  };
+
+  envObj.NO_PROXY = mergeList(envObj.NO_PROXY);
+  envObj.no_proxy = mergeList(envObj.no_proxy);
+  return required;
 }
 
 /**
@@ -38,20 +95,7 @@ export function ensureLocalNoProxy(
   const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
   if (!isLoopback) return false;
 
-  const required = ['127.0.0.1', 'localhost'];
-  const mergeList = (existing?: string): string => {
-    const items = String(existing || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const r of required) {
-      if (!items.includes(r)) items.unshift(r);
-    }
-    return items.join(',');
-  };
-
-  envObj.NO_PROXY = mergeList(envObj.NO_PROXY);
-  envObj.no_proxy = mergeList(envObj.no_proxy);
+  ensureNoProxyHosts([], envObj);
   return true;
 }
 

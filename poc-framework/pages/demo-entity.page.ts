@@ -7,6 +7,8 @@
 import type { Page } from '@playwright/test';
 import { safeDataName } from '../../reusable-kit/src/utils.mjs';
 import { MicroAppDriver } from '../core/micro-app-driver.ts';
+import { HybridSession } from '../core/hybrid-api.ts';
+import { SeedLedger } from '../core/seed-ledger.ts';
 import { ElementPlusAdapter } from '../components/element-plus.ts';
 import { BaseMicroPage, type SaveDraftResult, type SearchListResult } from './base-micro-page.ts';
 
@@ -70,5 +72,42 @@ export class DemoEntityPage extends BaseMicroPage {
       checkFieldLabel: this.cfg.nameLabel,
     });
     return { code, saveResult };
+  }
+
+  /**
+   * 提速样板（API Seed + 深链直达 UI 校验 + SeedLedger 逆序清理）：
+   * 绕过慢速 UI 填表造前置数据，2s 内由 HybridSession 造草稿后深链直达列表页查验，结束自动按 LIFO 清理 AUTO_ 数据。
+   */
+  async seedViaApiAndVerifyInList(
+    api: HybridSession,
+    ledger: SeedLedger,
+    opts: {
+      createEndpoint: string;
+      buildDeleteEndpoint: (id: string) => string;
+      buildPayload: (autoCode: string) => unknown;
+      extractId?: (data: unknown) => string;
+      prefix?: string;
+    },
+  ): Promise<{ code: string; seededId: string; listState: SearchListResult }> {
+    await api.refreshAuth();
+    const code = safeDataName(opts.prefix || 'AUTO_WB');
+    const seeded = await ledger.seedAndTrack({
+      entityType: 'demo-entity',
+      createEndpoint: opts.createEndpoint,
+      payload: opts.buildPayload(code),
+      recordNameOrCode: code,
+      extractId: (res) => {
+        if (opts.extractId) return opts.extractId(res.data);
+        const body = res.data as Record<string, unknown> | null;
+        const inner = (body?.data as Record<string, unknown> | undefined) || body;
+        return String(inner?.id ?? '');
+      },
+      buildDeleteEndpoint: opts.buildDeleteEndpoint,
+    });
+
+    // 深链直达目标列表页（带 readyButtonRe 压降固定 settleMs 至 200ms），避免逐级点击侧边栏
+    const scope = await this.open(this.cfg.listRoute, { readyButtonRe: /查\s*询/ });
+    const listState = await this.searchList(scope, { [this.cfg.codeLabel]: code }, this.cfg.listApiPattern);
+    return { code, seededId: seeded.id, listState };
   }
 }

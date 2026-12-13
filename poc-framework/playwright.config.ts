@@ -1,4 +1,14 @@
 import { defineConfig } from '@playwright/test';
+import { ensureNoProxyHosts } from './core/cdp-helper.ts';
+
+// 在拉起浏览器进程前先合并本地环回、业务基址域名与 APP_NO_PROXY_DOMAINS 到 NO_PROXY，免疫沙箱代理 502
+ensureNoProxyHosts([
+  process.env.DEBUG_CDP,
+  process.env.TEST_CDP_URL,
+  process.env.APP_BASE_URL,
+  process.env.TEST_BASE_URL,
+  process.env.API_BASE_URL,
+]);
 
 /**
  * PoC 框架专用 Playwright 离线配置：

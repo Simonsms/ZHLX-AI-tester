@@ -92,7 +92,8 @@ export class BaseMicroPage {
     // 若已传入 readyButtonRe，改由 waitForReadyScope 命中即放行，将固定 settleMs 压缩至 200ms 提速
     const defaultSettleMs = opts.readyButtonRe ? 200 : 1500;
     await navigateToModuleRoute(this.page, baseURL, route, { settleMs: opts.settleMs ?? defaultSettleMs });
-    const timeoutMs = opts.readyTimeoutMs ?? 20_000;
+    const envReadyMs = Number(process.env.POC_READY_TIMEOUT_MS || 0);
+    const timeoutMs = opts.readyTimeoutMs ?? Math.max(20_000, Number.isFinite(envReadyMs) ? envReadyMs : 0);
     if (opts.readyButtonRe) {
       return this.waitForReadyScope(
         (scope) => scope.getByRole('button', { name: opts.readyButtonRe as RegExp }).first(),
@@ -182,14 +183,15 @@ export class BaseMicroPage {
   }
 
   /**
-   * 跨主文档与存活子 Frame 预检目标标签是否绑定非分页器 .el-select（用于前置诊断，不触发点击）
+   * 跨主文档与存活子 Frame 预检目标标签是否绑定非分页器 .el-select（用于前置诊断，不触发点击）。
+   * 默认超时 10s 覆盖微前端冷挂载耗时（~5s），一旦命中 select 或 input-not-select 立即提前返回，不拖慢快页面。
    */
   async probeSelect(
     scope: Locator | Frame | Page,
     labelText: string,
     opts: { timeoutMs?: number; intervalMs?: number; strictFormItem?: boolean } = {},
   ): Promise<SelectProbeResult & { scope: Locator | Frame }> {
-    const timeoutMs = opts.timeoutMs ?? 2_500;
+    const timeoutMs = opts.timeoutMs ?? 10_000;
     const intervalMs = opts.intervalMs ?? 250;
     const deadline = Date.now() + timeoutMs;
     const probeOpts = { strictFormItem: opts.strictFormItem };
