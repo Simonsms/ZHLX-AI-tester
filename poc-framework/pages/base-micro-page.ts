@@ -25,7 +25,9 @@ import {
   ElementPlusAdapter,
   buildSelectCandidates,
   type FieldValidationResult,
+  type SelectOptionParams,
   type SelectOptionResult,
+  type SelectProbeResult,
   type ToastMatchResult,
 } from '../components/element-plus.ts';
 
@@ -87,7 +89,9 @@ export class BaseMicroPage {
     opts: { settleMs?: number; readyTimeoutMs?: number; readyButtonRe?: RegExp } = {},
   ): Promise<Locator | Frame> {
     const baseURL = this.options.baseURL || process.env.APP_BASE_URL || this.page.url() || 'http://127.0.0.1';
-    await navigateToModuleRoute(this.page, baseURL, route, { settleMs: opts.settleMs ?? 1500 });
+    // 若已传入 readyButtonRe，改由 waitForReadyScope 命中即放行，将固定 settleMs 压缩至 200ms 提速
+    const defaultSettleMs = opts.readyButtonRe ? 200 : 1500;
+    await navigateToModuleRoute(this.page, baseURL, route, { settleMs: opts.settleMs ?? defaultSettleMs });
     const timeoutMs = opts.readyTimeoutMs ?? 20_000;
     if (opts.readyButtonRe) {
       return this.waitForReadyScope(
@@ -177,36 +181,90 @@ export class BaseMicroPage {
     });
   }
 
-  /** Element Plus 下拉选值（抗子 iframe 延迟挂载 + 兼容表单页/列表页无 .el-form-item + 双 Frame Teleport 弹层） */
+  /**
+   * 跨主文档与存活子 Frame 预检目标标签是否绑定非分页器 .el-select（用于前置诊断，不触发点击）
+   */
+  async probeSelect(
+    scope: Locator | Frame | Page,
+    labelText: string,
+    opts: { timeoutMs?: number; intervalMs?: number; strictFormItem?: boolean } = {},
+  ): Promise<SelectProbeResult & { scope: Locator | Frame }> {
+    const timeoutMs = opts.timeoutMs ?? 2_500;
+    const intervalMs = opts.intervalMs ?? 250;
+    const deadline = Date.now() + timeoutMs;
+    const probeOpts = { strictFormItem: opts.strictFormItem };
+    let lastInputScope: Locator | Frame | null = null;
+
+    while (Date.now() <= deadline) {
+      const scopes: Array<Locator | Frame> = [scope as Locator | Frame];
+      const frames = typeof this.page.frames === 'function' ? this.page.frames() : [];
+      for (const f of frames) {
+        if (!f.isDetached?.() && !scopes.includes(f)) {
+          scopes.push(f);
+        }
+      }
+
+      for (const s of scopes) {
+        const res = await this.ep.probeSelectContainer(s, labelText, probeOpts);
+        if (res.found) {
+          return { ...res, scope: s };
+        }
+        if (res.detectedKind === 'input-not-select' && !lastInputScope) {
+          lastInputScope = s;
+        }
+      }
+
+      // 若已明确看到该标签在页面中对应 .el-input，且所有 frame 均无同名 .el-select，提前结束等待
+      if (lastInputScope) {
+        return { found: false, matchedBy: null, detectedKind: 'input-not-select', scope: lastInputScope };
+      }
+
+      if (Date.now() >= deadline) break;
+      await this.page.waitForTimeout?.(intervalMs);
+    }
+
+    return { found: false, matchedBy: null, detectedKind: 'not-found', scope: scope as Locator | Frame };
+  }
+
+  /** Element Plus 下拉选值（抗子 iframe 延迟挂载 + 兼容表单页/列表页无 .el-form-item + 硬排除分页器 + 双 Frame Teleport 弹层） */
   async select(
     scope: Locator | Frame | Page,
     labelText: string,
     optionText = '',
-    opts: { timeout?: number; verifyClosed?: boolean } = {},
+    opts: SelectOptionParams = {},
   ): Promise<SelectOptionResult> {
     const timeout = opts.timeout ?? 10_000;
-    const readyScope = await this.waitForReadyScope(
-      (s) => buildSelectCandidates(s, labelText)[0].locator,
-      { initialScope: scope as Locator | Frame, timeoutMs: Math.min(timeout, 3_000) },
-    ).catch(() => scope as Locator | Frame);
-    // 若首选 form-item 未命中（如列表页 0 个 .el-form-item），再跨存活子 frame 寻找命中 label-ancestor / label-sibling 的作用域
-    const checkAnyCandidateVisible = async (s: Locator | Frame): Promise<boolean> => {
-      for (const c of buildSelectCandidates(s, labelText)) {
-        if (await c.locator.isVisible().catch(() => false)) return true;
-      }
-      return false;
-    };
-    let finalScope: Locator | Frame = readyScope;
-    if (!(await checkAnyCandidateVisible(finalScope))) {
+    const probeOpts = { strictFormItem: opts.strictFormItem };
+
+    // 按 form-item -> label-ancestor -> label-sibling 优先级同轮跨主/子 frame 探测，命中即走，避免在 0 form-item 页面白等 3 秒
+    const findFirstMatchingScope = async (initial: Locator | Frame): Promise<Locator | Frame | null> => {
+      const scopes: Array<Locator | Frame> = [initial];
       const frames = typeof this.page.frames === 'function' ? this.page.frames() : [];
       for (const f of frames) {
-        if (f.isDetached?.()) continue;
-        if (await checkAnyCandidateVisible(f)) {
-          finalScope = f;
-          break;
+        if (!f.isDetached?.() && !scopes.includes(f)) scopes.push(f);
+      }
+      for (const s of scopes) {
+        for (const c of buildSelectCandidates(s, labelText, probeOpts)) {
+          if (await c.locator.isVisible().catch(() => false)) {
+            return s;
+          }
         }
       }
+      return null;
+    };
+
+    const probeDeadline = Date.now() + Math.min(timeout, 3_000);
+    let finalScope: Locator | Frame = scope as Locator | Frame;
+    while (Date.now() <= probeDeadline) {
+      const hit = await findFirstMatchingScope(finalScope);
+      if (hit) {
+        finalScope = hit;
+        break;
+      }
+      if (Date.now() >= probeDeadline) break;
+      await this.page.waitForTimeout?.(250);
     }
+
     return this.ep.selectOption(finalScope, labelText, optionText, opts);
   }
 
@@ -245,10 +303,14 @@ export class BaseMicroPage {
   ): Promise<SearchListResult> {
     const queryButtonRe = opts.queryButtonRe || /查\s*询/;
     const timeout = opts.timeout ?? 20_000;
-    const readyScope = await this.waitForReadyScope(
-      (s) => s.getByRole('button', { name: queryButtonRe }).first(),
-      { initialScope: scope as Locator | Frame, timeoutMs: timeout },
-    );
+    const initialQueryBtn = scope.getByRole('button', { name: queryButtonRe }).first();
+    const alreadyReady = await initialQueryBtn.isVisible().catch(() => false);
+    const readyScope = alreadyReady
+      ? (scope as Locator | Frame)
+      : await this.waitForReadyScope(
+          (s) => s.getByRole('button', { name: queryButtonRe }).first(),
+          { initialScope: scope as Locator | Frame, timeoutMs: timeout },
+        );
 
     for (const [label, value] of Object.entries(filters)) {
       await this.fill(readyScope, label, value);
@@ -256,7 +318,7 @@ export class BaseMicroPage {
     const queryBtn = readyScope.getByRole('button', { name: queryButtonRe }).first();
     return waitForListReady(this.page, {
       apiPattern,
-      scope: readyScope as Page,
+      scope: readyScope as unknown as Page,
       trigger: () => this.driver.safeClick(queryBtn, { timeout }),
       timeout,
       settleMs: opts.settleMs ?? 500,

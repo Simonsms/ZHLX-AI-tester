@@ -27,7 +27,7 @@
 | **1. 强韧元素交互（破跨 Realm 拦截）** | [`core/micro-app-driver.ts`](../poc-framework/core/micro-app-driver.ts) | `safeClick` 集成 P1/P16（先清 `driver.js` + `el-tour` 遮罩）+ **拒绝盲点 `disabled` 按钮** + P9 视口居中滚避底部悬浮栏 + 硬件坐标兜底；`safeFill` 覆盖 ASCII 真按键、中文同 Realm 隐藏 `iframe` 注入与 IME 合成事件 + 回读强校验；`clickAndWaitApi` 防 `NO_API` 假绿 |
 | **2. UI + API 会话共享（ChromiumPage + SessionPage）** | [`core/hybrid-api.ts`](../poc-framework/core/hybrid-api.ts) | 解决初版原型仅读 `localStorage` 会扑空的问题：结合 P18 实测升级为 **`sessionStorage → localStorage → cookies` 全通道自动探测** + 完整 Cookie 同步；新增 `safeDeleteAutoRecord` 强制校验 `AUTO_` 前缀防误删真实业务数据 |
 | **3. 本地已打开 Chrome 秒级接管热调试** | [`core/cdp-helper.ts`](../poc-framework/core/cdp-helper.ts) & [`core/fixtures.ts`](../poc-framework/core/fixtures.ts) | 修复盲取 `pages()[0]` 易拿到 `about:blank` 的坑，按 `POC_LIST_ROUTE` 精准挑选活跃业务标签页且断开绝不关用户 Chrome；内置 `ensureLocalNoProxy` 自动免疫企业 `http_proxy` 劫持 `127.0.0.1:9222`；**未设 `DEBUG_CDP` 时自动无缝切回 V1.0 双通道免重登（`.auth/app-auth.json`）** |
-| **4. 面向业务的极简 POM 封装** | [`components/element-plus.ts`](../poc-framework/components/element-plus.ts) & [`pages/base-micro-page.ts`](../poc-framework/pages/base-micro-page.ts) | `BaseMicroPage` 同时支持 `micro-app[name="..."]` keep-alive 隔离与双 Frame 延迟挂载轮询（`waitForReadyScope` 防首跑抖动）；`ElementPlusAdapter` 使用单条同 Frame XPath 兼容标准表单 `.el-form-item` 与列表页 `0` 个 `.el-form-item` 搜索栏，并支持 `[子 Frame, 主文档 Page]` 双作用域 Teleport 弹层定位；内置 P7/P20 标签锚定、P21 只读下拉容器、P22 3s Toast 双通道捕获、P8 字段自错隔离与「0 请求标 `SUSPECT_BUG`」防假绿机制 |
+| **4. 面向业务的极简 POM 封装** | [`components/element-plus.ts`](../poc-framework/components/element-plus.ts) & [`pages/base-micro-page.ts`](../poc-framework/pages/base-micro-page.ts) | `BaseMicroPage` 同时支持 `micro-app[name="..."]` keep-alive 隔离与双 Frame 延迟挂载轮询（`waitForReadyScope` 防首跑抖动，带 `readyButtonRe` 时自动压缩固定等待至 200ms）；`ElementPlusAdapter` 使用单条同 Frame XPath 兼容标准表单 `.el-form-item` 与无 `.el-form-item` 搜索栏，**硬排除 `.el-pagination` 分页器与跨字段错配**（回退命中记 `WARN_FALLBACK` 并提供 `probeSelect` 预检），支持 `[子 Frame, 主文档 Page]` 双作用域 Teleport 弹层定位与诊断；内置 P7/P20 标签锚定、P21 只读下拉容器、P22 3s Toast 双通道捕获、P8 字段自错隔离与「0 请求标 `SUSPECT_BUG`」防假绿机制 |
 
 ---
 
@@ -62,7 +62,7 @@ poc-framework/
 │   ├── auth.setup.ts             # 全局双通道免登录态生成（.auth/app-auth.json）
 │   └── poc-verify.spec.ts        # 6 项现场验收 Checklist 验证套件
 └── test/
-    └── selftest.ts               # 零浏览器/零网络离线单元测试（10/10 PASS）
+    └── selftest.ts               # 零浏览器/零网络离线单元测试（11/11 PASS）
 ```
 
 ---

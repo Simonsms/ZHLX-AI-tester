@@ -15,7 +15,13 @@ import {
   buildAuthHeaders,
 } from '../core/hybrid-api.ts';
 import { resolveCdpTargetPage, ensureLocalNoProxy } from '../core/cdp-helper.ts';
-import { ElementPlusAdapter, isPageOrFrame, relativeRoot } from '../components/element-plus.ts';
+import {
+  ElementPlusAdapter,
+  buildSelectCandidates,
+  buildStandaloneInputByLabelLocator,
+  isPageOrFrame,
+  relativeRoot,
+} from '../components/element-plus.ts';
 import { BaseMicroPage } from '../pages/base-micro-page.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -368,11 +374,14 @@ await runTest('ElementPlusAdapter (缺陷 1 回归): 子 Frame（含 .page() 方
   assert.equal(optionClicked, true);
   assert.equal(res.pickedText, '子Frame选项A');
   assert.equal(res.matchedBy, 'form-item');
+  assert.equal(res.fallbackWarning, false);
   assert.equal(res.popperScope, 'same-frame');
+  assert.equal(res.popperDiagnostics.scopeType, 'frame');
+  assert.ok(res.popperDiagnostics.sameFrameVisible >= 1);
   assert.equal(res.popperClosed, true);
 });
 
-await runTest('ElementPlusAdapter (缺陷 2 回归): 列表页 0 个 .el-form-item 时自动回退 label-sibling 选中下拉', async () => {
+await runTest('ElementPlusAdapter (缺陷 2 回归): 列表页 0 个 .el-form-item 时自动回退紧邻兄弟 label-sibling 并标记 fallbackWarning', async () => {
   let popperOpen = false;
   const mockPage: any = {
     url: () => 'http://example.local/app/list',
@@ -380,10 +389,10 @@ await runTest('ElementPlusAdapter (缺陷 2 回归): 列表页 0 个 .el-form-it
     evaluate: async () => 0,
     waitForTimeout: async () => {},
     locator: (sel: string) => {
-      if (sel.includes('form-item') || sel.includes('ancestor::')) {
+      if (sel.includes('form-item') || sel.includes('/ancestor::*[')) {
         return { first: () => ({ isVisible: async () => false }) };
       }
-      if (sel.includes('following::')) {
+      if (sel.includes('/following-sibling::*[1]')) {
         return {
           first: () => ({
             isVisible: async () => true,
@@ -420,8 +429,83 @@ await runTest('ElementPlusAdapter (缺陷 2 回归): 列表页 0 个 .el-form-it
   const ep = new ElementPlusAdapter(mockPage);
   const res = await ep.selectOption(mockPage, '资源类型', '列表筛选项1');
   assert.equal(res.matchedBy, 'label-sibling');
+  assert.equal(res.fallbackWarning, true);
+  assert.equal(res.popperDiagnostics.scopeType, 'page');
   assert.equal(res.pickedText, '列表筛选项1');
   assert.equal(res.popperClosed, true);
+});
+
+await runTest('ElementPlusAdapter (缺陷 4 防假绿回归): 严禁全局 following:: 误命中分页器 + 限制跨字段容器 + 识别纯文本输入', async () => {
+  const capturedSelectors: string[] = [];
+  const recorderScope: any = {
+    locator: (sel: string) => {
+      capturedSelectors.push(sel);
+      return { first: () => ({ isVisible: async () => false }) };
+    },
+  };
+
+  // 1) 校验所有带标签候选均排除 el-pagination 且不使用无边界 following::
+  const cands = buildSelectCandidates(recorderScope, '所属单位');
+  assert.deepEqual(
+    cands.map((c) => c.via),
+    ['form-item', 'label-ancestor', 'label-sibling'],
+  );
+  for (const sel of capturedSelectors) {
+    assert.ok(sel.includes('el-pagination'), `候选 XPath 必须硬排除分页器 el-pagination: ${sel}`);
+    assert.equal(/\/following::/.test(sel), false, `禁止使用无边界全局 following:: 轴: ${sel}`);
+  }
+  const siblingSel = capturedSelectors[2];
+  assert.ok(siblingSel.includes('/following-sibling::*[1]'), 'label-sibling 必须收紧为紧邻兄弟轴 following-sibling::*[1]');
+  const ancestorSel = capturedSelectors[1];
+  assert.ok(ancestorSel.includes('position()<=2'), 'label-ancestor 必须收紧祖先深度至 2 层以内');
+  assert.ok(ancestorSel.includes('count('), 'label-ancestor 必须限制单字段容器防止跨字段错配');
+
+  // 2) strictFormItem 仅输出 form-item，不启用降级回退链
+  const strictCands = buildSelectCandidates(recorderScope, '所属单位', { strictFormItem: true });
+  assert.deepEqual(
+    strictCands.map((c) => c.via),
+    ['form-item'],
+  );
+
+  // 3) 空标签 first-select 也必须硬排除分页器
+  capturedSelectors.length = 0;
+  buildSelectCandidates(recorderScope, '');
+  assert.equal(capturedSelectors.length, 1);
+  assert.ok(capturedSelectors[0].includes('el-pagination'), 'first-select 同样必须排除 el-pagination');
+
+  // 4) 当标签在列表页实际绑定 .el-input（无同容器 .el-select）时：probe 返回 input-not-select，selectOption 必须报错而非假绿
+  const inputOnlyPage: any = {
+    url: () => 'http://example.local/app/list',
+    mainFrame: () => ({}),
+    frames: () => [],
+    evaluate: async () => 0,
+    waitForTimeout: async () => {},
+    locator: (sel: string) => {
+      const isInputProbe = sel.includes(' | ') && sel.includes('el-input');
+      return {
+        first: () => ({
+          isVisible: async () => isInputProbe,
+        }),
+      };
+    },
+  };
+  const ep = new ElementPlusAdapter(inputOnlyPage);
+  const probe = await ep.probeSelectContainer(inputOnlyPage, '所属单位');
+  assert.equal(probe.found, false);
+  assert.equal(probe.detectedKind, 'input-not-select');
+
+  const inputProbeLoc = buildStandaloneInputByLabelLocator(inputOnlyPage, '所属单位');
+  assert.equal(await inputProbeLoc.isVisible(), true);
+
+  await assert.rejects(
+    () => ep.selectOption(inputOnlyPage, '所属单位', '', { timeout: 50 }),
+    /未找到可见的非分页器 \.el-select 容器.*文本输入框/,
+  );
+
+  const pageObj = new BaseMicroPage(inputOnlyPage, undefined, ep);
+  const pageProbe = await pageObj.probeSelect(inputOnlyPage, '所属单位', { timeoutMs: 200 });
+  assert.equal(pageProbe.found, false);
+  assert.equal(pageProbe.detectedKind, 'input-not-select');
 });
 
 await runTest('BaseMicroPage (缺陷 3 回归): 主文档外壳先出现、子 Frame 延迟挂载【查询】按钮时自动切换作用域无抖动', async () => {

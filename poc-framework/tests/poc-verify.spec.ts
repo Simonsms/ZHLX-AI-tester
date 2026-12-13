@@ -12,7 +12,8 @@
  *   - APP_BASE_URL           非 CDP 模式下的系统基地址（配合 .auth/app-auth.json 双通道免重登）
  *   - POC_SUBAPP_NAME        可选 micro-app[name="..."] 作用域名称
  *   - POC_IFRAME_SELECTOR    可选子应用隐藏 iframe 选择器（默认自动探测 iframe[name^="micro-app"]）
- *   - POC_LIST_ROUTE         可选列表路由（未传时直接检验当前已打开页面）
+ *   - POC_LIST_ROUTE         可选列表路由（未传时直接检验当前已打开页面；CDP 标签匹配优先用 POC_TARGET_ROUTE，缺省回退本项）
+ *   - POC_TARGET_ROUTE       可选 CDP 标签页路由匹配覆写（默认回退 POC_LIST_ROUTE）
  *   - POC_LIST_API_RE        可选列表分页接口正则（默认 /api/.*\/page）
  *   - POC_CLICK_BTN_NAME     可选待测点击按钮文案（默认 "新增"）
  *   - POC_INPUT_LABEL        可选待测输入框前置标签（默认 "名称"）
@@ -97,12 +98,30 @@ test.describe('微前端 PoC 现场验收套件（DrissionPage 架构精华 + Pl
       process.env.POC_LIST_ROUTE && !appPage.url().includes(process.env.POC_LIST_ROUTE)
         ? await pageObj.open(process.env.POC_LIST_ROUTE)
         : await pageObj.resolveScope();
-    const res = await pageObj.select(scope, selectLabel, process.env.POC_SELECT_OPTION || '');
+
+    // 前置可用性预检：若确认目标标签实际对应的是文本输入框(.el-input)而非下拉框(.el-select)，显式跳过避免无意义回退或误判
+    const probe = await pageObj.probeSelect(scope, selectLabel, { timeoutMs: 3_000 });
+    if (probe.detectedKind === 'input-not-select') {
+      const reason = `标签「${selectLabel}」在当前页面对应文本输入框(.el-input)而非下拉框(.el-select)，已排除分页器并跳过 Checklist-4；请换用含下拉的页面或标签验证`;
+      test.info().annotations.push({ type: 'SELECT_SKIP_REASON', description: reason });
+      test.skip(true, reason);
+    }
+
+    const res = await pageObj.select(probe.scope, selectLabel, process.env.POC_SELECT_OPTION || '');
     expect(res.pickedText.length, '未成功选中下拉选项').toBeGreaterThan(0);
     expect(res.popperClosed, '选中下拉项后弹层未正常关闭').toBe(true);
+    if (res.fallbackWarning) {
+      test.info().annotations.push({
+        type: 'WARN_FALLBACK',
+        description: `label="${selectLabel}" 命中非 form-item 回退路径 matchedBy=${res.matchedBy}，请人工复核选中项「${res.pickedText}」`,
+      });
+    }
     test.info().annotations.push({
       type: 'SELECT_PICKED',
-      description: `${res.pickedText} (matchedBy=${res.matchedBy}, popperScope=${res.popperScope})`,
+      description:
+        `${res.pickedText} (matchedBy=${res.matchedBy}, popperScope=${res.popperScope}, ` +
+        `scopeType=${res.popperDiagnostics.scopeType}, sameFrame=${res.popperDiagnostics.sameFrameVisible}, ` +
+        `mainPage=${res.popperDiagnostics.mainPageVisible})`,
     });
   });
 

@@ -29,13 +29,32 @@ export interface SelectOptionParams {
   timeout?: number;
   /** 是否在点击选项后断言弹层收起（默认 true） */
   verifyClosed?: boolean;
+  /** 为 true 时仅允许命中标准 .el-form-item，禁止降级回退链（默认 false） */
+  strictFormItem?: boolean;
+}
+
+export interface PopperDiagnostics {
+  scopeType: 'page' | 'frame' | 'locator';
+  sameFrameVisible: number;
+  mainPageVisible: number;
 }
 
 export interface SelectOptionResult {
   pickedText: string;
   popperClosed: boolean;
   matchedBy: 'form-item' | 'label-ancestor' | 'label-sibling' | 'first-select';
+  /** 命中非 form-item 回退链时置 true，便于外层记录 WARN_FALLBACK 人工复核 */
+  fallbackWarning: boolean;
   popperScope: 'same-frame' | 'main-page';
+  /** 弹层双作用域可见计数快照，便于定位 micro-app Teleport 落点 */
+  popperDiagnostics: PopperDiagnostics;
+}
+
+export interface SelectProbeResult {
+  found: boolean;
+  matchedBy: SelectOptionResult['matchedBy'] | null;
+  /** 未命中 .el-select 时，若确认该标签同容器绑定的是 .el-input/.el-textarea 则标记为 input-not-select */
+  detectedKind: 'select' | 'input-not-select' | 'not-found';
 }
 
 export interface ToastMatchResult {
@@ -100,43 +119,89 @@ function xpathLiteral(text: string): string {
     .join(', \'"\', ')})`;
 }
 
+/** XPath 1.0 谓词：匹配 .el-select 且硬排除分页器（.el-pagination）内的每页条数下拉，彻底封死假绿 */
+const SELECT_CLASS_PRED = 'contains(concat(" ",normalize-space(@class)," ")," el-select ")';
+const NOT_PAGINATION_PRED = 'not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," el-pagination ")])';
+const NON_PAGINATION_SELECT_PRED = `${SELECT_CLASS_PRED} and ${NOT_PAGINATION_PRED}`;
+
 /**
- * 构造按标签定位 .el-select 的多结构候选定位器（全单条 XPath，0 跨 frame 风险）：
- *   1) 标准表单：.el-form-item 内含目标标签的 .el-select；
- *   2) 列表搜索栏近邻容器：最内层标签节点的 1~3 层父容器内的 .el-select；
- *   3) 列表搜索栏兄弟结构：最内层标签节点后紧跟的第一个 .el-select。
+ * XPath 1.0 谓词：匹配独立文本输入框（.el-input / .el-textarea），排除嵌套在 .el-select 内部的输入壳；
+ * 用于限制 label-ancestor / label-sibling 绝不跨字段抓到隔壁字段的 .el-select。
+ */
+const STANDALONE_INPUT_PRED =
+  '(contains(concat(" ",normalize-space(@class)," ")," el-input ") or ' +
+  'contains(concat(" ",normalize-space(@class)," ")," el-textarea ")) and ' +
+  'not(ancestor::*[contains(concat(" ",normalize-space(@class)," ")," el-select ")])';
+
+const NON_LAYOUT_CONTAINER_PRED =
+  'not(.//*[contains(concat(" ",normalize-space(@class)," ")," el-table ") or ' +
+  'contains(concat(" ",normalize-space(@class)," ")," el-pagination ")])';
+
+/**
+ * 构造按标签定位 .el-select 的多结构候选定位器（全单条 XPath 1.0，0 跨 frame 风险，防分页器/跨字段假绿）：
+ *   1) 标准表单：.el-form-item 内含目标标签的非分页器 .el-select；
+ *   2) 列表搜索栏单字段包装盒：最内层标签的 1~2 层祖先容器内仅含 1 个非分页器 .el-select 且不含其它独立输入框；
+ *   3) 列表搜索栏紧邻兄弟：最内层标签的紧邻第 1 个兄弟节点（following-sibling::*[1]）自身或其内部仅含 1 个非分页器 .el-select。
  */
 export function buildSelectCandidates(
   scope: ScopeLike,
   labelText: string,
+  opts: { strictFormItem?: boolean } = {},
 ): Array<{ via: SelectOptionResult['matchedBy']; locator: Locator }> {
   const clean = String(labelText || '').trim();
   if (!clean) {
-    return [{ via: 'first-select', locator: scope.locator('.el-select').first() }];
+    return [{ via: 'first-select', locator: scope.locator(`xpath=.//*[${NON_PAGINATION_SELECT_PRED}]`).first() }];
   }
 
   const lit = xpathLiteral(clean);
-  const selectPred = 'contains(concat(" ",normalize-space(@class)," ")," el-select ")';
   const leafLabel = `.//*[contains(normalize-space(),${lit}) and not(.//*[contains(normalize-space(),${lit})])]`;
 
-  return [
+  const candidates: Array<{ via: SelectOptionResult['matchedBy']; locator: Locator }> = [
     {
       via: 'form-item',
       locator: scope
-        .locator(`xpath=.//*[contains(@class,"form-item")][.//*[contains(normalize-space(),${lit})]]//*[${selectPred}]`)
+        .locator(
+          `xpath=.//*[contains(@class,"form-item")][.//*[contains(normalize-space(),${lit})]]//*[${NON_PAGINATION_SELECT_PRED}]`,
+        )
         .first(),
-    },
-    {
-      via: 'label-ancestor',
-      locator: scope
-        .locator(`xpath=${leafLabel}/ancestor::*[position()<=3][.//*[${selectPred}]][1]//*[${selectPred}][1]`)
-        .first(),
-    },
-    {
-      via: 'label-sibling',
-      locator: scope.locator(`xpath=${leafLabel}/following::*[${selectPred}][1]`).first(),
     },
   ];
+
+  if (!opts.strictFormItem) {
+    candidates.push(
+      {
+        via: 'label-ancestor',
+        locator: scope
+          .locator(
+            `xpath=${leafLabel}/ancestor::*[position()<=2][${NON_LAYOUT_CONTAINER_PRED} and count(.//*[${NON_PAGINATION_SELECT_PRED}])=1 and not(.//*[${STANDALONE_INPUT_PRED}])][1]//*[${NON_PAGINATION_SELECT_PRED}][1]`,
+          )
+          .first(),
+      },
+      {
+        via: 'label-sibling',
+        locator: scope
+          .locator(
+            `xpath=${leafLabel}/following-sibling::*[1][count(descendant-or-self::*[${NON_PAGINATION_SELECT_PRED}])=1 and not(descendant-or-self::*[${STANDALONE_INPUT_PRED}])]/descendant-or-self::*[${NON_PAGINATION_SELECT_PRED}][1]`,
+          )
+          .first(),
+      },
+    );
+  }
+
+  return candidates;
+}
+
+/** 构造判定“该标签实际绑定的是普通文本输入框（.el-input/.el-textarea）而非下拉框”的探测定位器 */
+export function buildStandaloneInputByLabelLocator(scope: ScopeLike, labelText: string): Locator {
+  const clean = String(labelText || '').trim();
+  const lit = xpathLiteral(clean);
+  const leafLabel = `.//*[contains(normalize-space(),${lit}) and not(.//*[contains(normalize-space(),${lit})])]`;
+  const xpath = [
+    `.//*[contains(@class,"form-item")][.//*[contains(normalize-space(),${lit})]]//*[${STANDALONE_INPUT_PRED}]`,
+    `${leafLabel}/ancestor::*[position()<=2][${NON_LAYOUT_CONTAINER_PRED} and count(.//*[${STANDALONE_INPUT_PRED}])=1 and not(.//*[${NON_PAGINATION_SELECT_PRED}])][1]//*[${STANDALONE_INPUT_PRED}][1]`,
+    `${leafLabel}/following-sibling::*[1][count(descendant-or-self::*[${STANDALONE_INPUT_PRED}])=1 and not(descendant-or-self::*[${NON_PAGINATION_SELECT_PRED}])]/descendant-or-self::*[${STANDALONE_INPUT_PRED}][1]`,
+  ].join(' | ');
+  return scope.locator(`xpath=${xpath}`).first();
 }
 
 export class ElementPlusAdapter {
@@ -149,14 +214,39 @@ export class ElementPlusAdapter {
   }
 
   /**
-   * 轮询定位目标 .el-select 容器（支持标准表单与无 .el-form-item 的列表搜索栏，零跨 frame 报错）
+   * 轻量预检当前作用域内目标标签是否绑定了可见的非分页器 .el-select（不触发点击，防假绿前置诊断）
+   */
+  async probeSelectContainer(
+    scope: ScopeLike,
+    labelText: string,
+    opts: { strictFormItem?: boolean } = {},
+  ): Promise<SelectProbeResult> {
+    const candidates = buildSelectCandidates(scope, labelText, opts);
+    for (const cand of candidates) {
+      if (await cand.locator.isVisible().catch(() => false)) {
+        return { found: true, matchedBy: cand.via, detectedKind: 'select' };
+      }
+    }
+    const clean = String(labelText || '').trim();
+    if (clean) {
+      const inputLoc = buildStandaloneInputByLabelLocator(scope, clean);
+      if (await inputLoc.isVisible().catch(() => false)) {
+        return { found: false, matchedBy: null, detectedKind: 'input-not-select' };
+      }
+    }
+    return { found: false, matchedBy: null, detectedKind: 'not-found' };
+  }
+
+  /**
+   * 轮询定位目标 .el-select 容器（支持标准表单与无 .el-form-item 的列表搜索栏，零跨 frame 报错，硬排除分页器）
    */
   private async resolveSelectContainer(
     scope: ScopeLike,
     labelText: string,
     timeout: number,
+    opts: { strictFormItem?: boolean } = {},
   ): Promise<{ container: Locator; matchedBy: SelectOptionResult['matchedBy'] }> {
-    const candidates = buildSelectCandidates(scope, labelText);
+    const candidates = buildSelectCandidates(scope, labelText, opts);
     const deadline = Date.now() + timeout;
 
     while (Date.now() <= deadline) {
@@ -170,9 +260,18 @@ export class ElementPlusAdapter {
       await this.page.waitForTimeout?.(200);
     }
 
+    const probe = await this.probeSelectContainer(scope, labelText, opts).catch(
+      (): SelectProbeResult => ({ found: false, matchedBy: null, detectedKind: 'not-found' }),
+    );
+    const tried = candidates.map((c) => c.via).join(' / ');
+    const hint =
+      probe.detectedKind === 'input-not-select'
+        ? '；检测到该标签在当前页面实际对应文本输入框(.el-input/.el-textarea)而非下拉框'
+        : '';
+
     throw new Error(
-      `ElementPlusAdapter.selectOption 未找到可见的 .el-select 容器（label="${labelText}"，` +
-        `已尝试 form-item / label-ancestor / label-sibling，超时 ${timeout}ms）`,
+      `ElementPlusAdapter.selectOption 未找到可见的非分页器 .el-select 容器（label="${labelText}"，` +
+        `已尝试 ${tried}，超时 ${timeout}ms${hint}）`,
     );
   }
 
@@ -185,13 +284,29 @@ export class ElementPlusAdapter {
     scope: ScopeLike,
     optionText: string,
     timeout: number,
-  ): Promise<{ option: Locator; host: Page | Frame; popperScope: SelectOptionResult['popperScope'] }> {
+  ): Promise<{
+    option: Locator;
+    host: Page | Frame;
+    popperScope: SelectOptionResult['popperScope'];
+    popperDiagnostics: PopperDiagnostics;
+  }> {
+    const scopeType: PopperDiagnostics['scopeType'] =
+      scope === this.page ? 'page' : isPageOrFrame(scope) ? 'frame' : 'locator';
     const sameFrameRoot = relativeRoot(scope, this.page);
+    const hasDistinctFrame = Boolean(sameFrameRoot && sameFrameRoot !== this.page);
     const searchHosts: Array<{ host: Page | Frame; tag: SelectOptionResult['popperScope'] }> = [];
-    if (sameFrameRoot && sameFrameRoot !== this.page) {
+    if (hasDistinctFrame) {
       searchHosts.push({ host: sameFrameRoot, tag: 'same-frame' });
     }
     searchHosts.push({ host: this.page, tag: 'main-page' });
+
+    const countVisible = async (host: Page | Frame): Promise<number> => {
+      const loc = host.locator(VISIBLE_POPPER_OPTION_SELECTOR);
+      if (typeof loc?.count === 'function') {
+        return loc.count().catch(() => 0);
+      }
+      return (await loc?.first?.()?.isVisible?.().catch(() => false)) ? 1 : 0;
+    };
 
     const deadline = Date.now() + timeout;
     while (Date.now() <= deadline) {
@@ -199,7 +314,18 @@ export class ElementPlusAdapter {
         const options = host.locator(VISIBLE_POPPER_OPTION_SELECTOR);
         const target = optionText ? options.filter({ hasText: optionText }).first() : options.first();
         if (await target.isVisible().catch(() => false)) {
-          return { option: target, host, popperScope: tag };
+          const sameFrameVisible = hasDistinctFrame ? await countVisible(sameFrameRoot) : 0;
+          const mainPageVisible = await countVisible(this.page);
+          return {
+            option: target,
+            host,
+            popperScope: tag,
+            popperDiagnostics: {
+              scopeType,
+              sameFrameVisible: tag === 'same-frame' ? Math.max(1, sameFrameVisible) : sameFrameVisible,
+              mainPageVisible: tag === 'main-page' ? Math.max(1, mainPageVisible) : mainPageVisible,
+            },
+          };
         }
       }
       if (Date.now() >= deadline) break;
@@ -212,7 +338,8 @@ export class ElementPlusAdapter {
   }
 
   /**
-   * 选择 Element Plus 下拉框选项（兼容表单页/列表页无 .el-form-item、只读 el-select 与双 Frame Teleport 弹层）。
+   * 选择 Element Plus 下拉框选项（兼容表单页/列表页无 .el-form-item、只读 el-select 与双 Frame Teleport 弹层；
+   * 强制排除 .el-pagination 分页器与跨字段误匹配）。
    * 若不传 optionText，则选中第一个可见非禁用选项。
    */
   async selectOption(
@@ -221,17 +348,23 @@ export class ElementPlusAdapter {
     optionText = '',
     options: SelectOptionParams = {},
   ): Promise<SelectOptionResult> {
-    const { timeout = 10_000, verifyClosed = true } = options;
+    const { timeout = 10_000, verifyClosed = true, strictFormItem = false } = options;
 
     // P1 / P16：展开任何 Element Plus 下拉前先清理引导遮罩，防止清理触发外部点击导致下拉瞬间收起
     await dismissDriverGuide(this.page).catch(() => {});
 
-    const { container, matchedBy } = await this.resolveSelectContainer(scope, labelText, timeout);
+    const { container, matchedBy } = await this.resolveSelectContainer(scope, labelText, timeout, {
+      strictFormItem,
+    });
 
     // P21：点击外层 .el-select 容器而非内层容易被遮挡的 combobox input
     await this.driver.safeClick(container, { timeout });
 
-    const { option, host, popperScope } = await this.waitVisiblePopperOption(scope, optionText, timeout);
+    const { option, host, popperScope, popperDiagnostics } = await this.waitVisiblePopperOption(
+      scope,
+      optionText,
+      timeout,
+    );
     const pickedText = (await option.innerText().catch(() => '')).trim();
     await this.driver.safeClick(option, { timeout, centerScroll: false });
 
@@ -246,7 +379,8 @@ export class ElementPlusAdapter {
       popperClosed = !stillOpen;
     }
 
-    return { pickedText, popperClosed, matchedBy, popperScope };
+    const fallbackWarning = Boolean(String(labelText || '').trim()) && matchedBy !== 'form-item';
+    return { pickedText, popperClosed, matchedBy, fallbackWarning, popperScope, popperDiagnostics };
   }
 
   /** P6：前置树形末级叶子选择（解锁默认 is-disabled 的工具栏按钮） */
