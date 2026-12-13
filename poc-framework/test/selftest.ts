@@ -1040,17 +1040,129 @@ await runTest('WorkBuddy 专家与 5 小颗粒 Skill (阶段 1.5): 目录完整�
   assert.match(gitignore, /^midscene_run\/$/m, '.gitignore 须屏蔽 midscene_run/');
 });
 
-await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描', () => {
+await runTest('HybridSession (缺陷 7 回归): 初始过早快照后捕获到真流量 XHR 时自动刷新上下文与实时摘要', async () => {
+  let reqHandler: ((req: any) => void) | null = null;
+  let contextBuildCount = 0;
+  let lastBuiltHeaders: Record<string, string> = {};
+  let waitTicks = 0;
+
+  const lateXhrPage: any = {
+    url: () => 'http://example.local/home',
+    evaluate: async () => ({ raw: '"stale-ui-storage-token"', source: 'sessionStorage:ui:token' }),
+    context: () => ({ cookies: async () => [{ name: 'sid', value: '1' }] }),
+    on: (ev: string, fn: any) => {
+      if (ev === 'request') reqHandler = fn;
+    },
+    off: () => {},
+    waitForTimeout: async () => {
+      waitTicks += 1;
+      // 模拟 SPA 在 domcontentloaded 后第 2 个 tick 才发出首条携带真 authorization + tenant-id 的 XHR
+      if (waitTicks === 2 && reqHandler) {
+        reqHandler({
+          url: () => 'http://example.local/api/user/info',
+          resourceType: () => 'xhr',
+          headers: () => ({
+            authorization: 'Bearer live-gateway-uuid-999',
+            'tenant-id': 'tenant-live-01',
+          }),
+        });
+      }
+    },
+  };
+
+  const mockFactory = {
+    newContext: async (opts: any) => {
+      contextBuildCount += 1;
+      lastBuiltHeaders = opts.extraHTTPHeaders || {};
+      return {
+        get: async (ep: string) => ({
+          ok: () => true,
+          status: () => 200,
+          url: () => `http://example.local${ep}`,
+          text: async () => '{"ok":true}',
+        }),
+        post: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        put: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        delete: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        dispose: async () => {},
+      } as any;
+    },
+  };
+
+  // 1) createHybridSession 首次 eager refreshAuth 时尚未有 XHR → 暂落 sessionStorage
+  const session = new HybridSession(lateXhrPage, mockFactory);
+  await session.refreshAuth();
+  assert.equal(contextBuildCount, 1);
+  assert.equal(session.getAuthSummary().tokenSource, 'sessionStorage:ui:token');
+  assert.equal(lastBuiltHeaders.Authorization, 'Bearer stale-ui-storage-token');
+
+  // 2) waitForCapturedAuth 短等待 SPA 首条 XHR 发出后自动刷新，立即切到 request-header:authorization + tenant-id
+  await session.waitForCapturedAuth({ timeoutMs: 1_000, intervalMs: 10 });
+  const summaryAfterWait = session.getAuthSummary();
+  assert.equal(summaryAfterWait.tokenSource, 'request-header:authorization');
+  assert.ok(summaryAfterWait.capturedHeaderNames.includes('tenant-id'));
+  assert.equal(summaryAfterWait.passiveCaptureCount, 1);
+  assert.equal(contextBuildCount, 2);
+  assert.equal(lastBuiltHeaders.Authorization, 'Bearer live-gateway-uuid-999');
+  assert.equal(lastBuiltHeaders['tenant-id'], 'tenant-live-01');
+
+  // 3) 后续又有新 XHR 刷新了 Token（未显式调 refreshAuth）→ getAuthSummary 实时可见，且 getJson 的 ensureContext 自动重建上下文
+  (reqHandler as any)({
+    url: () => 'http://example.local/api/org/list',
+    resourceType: () => 'xhr',
+    headers: () => ({
+      authorization: 'Bearer rotated-gateway-uuid-002',
+      'tenant-id': 'tenant-live-02',
+    }),
+  });
+  const liveSummary = session.getAuthSummary();
+  assert.equal(liveSummary.tokenSource, 'request-header:authorization');
+  assert.equal(liveSummary.passiveCaptureCount, 2);
+  assert.notEqual(liveSummary.tokenFingerprint, summaryAfterWait.tokenFingerprint);
+
+  await session.getJson('/api/health');
+  assert.equal(contextBuildCount, 3, 'ensureContext 应在 sniffer 捕获新流量后自动刷新底层 APIRequestContext');
+  assert.equal(lastBuiltHeaders.Authorization, 'Bearer rotated-gateway-uuid-002');
+  assert.equal(lastBuiltHeaders['tenant-id'], 'tenant-live-02');
+  await session.dispose();
+});
+
+await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描（对齐 .gitignore 跳过运行期产物）', () => {
+  const SKIP_DIRS = new Set([
+    '.git',
+    'node_modules',
+    'playwright-report',
+    'test-results',
+    '.auth',
+    'reports',
+    'evidence',
+    'midscene_run',
+    '.midscene',
+    '__pycache__',
+    '.vscode',
+    '.idea',
+  ]);
+  const isIgnoredRuntimeFile = (name: string): boolean => {
+    if (name === '.env' || (name.startsWith('.env.') && name !== '.env.example')) return true;
+    return /^(?:auth\.json|batch-result\.json|results_.*\.json|raw_recorded\.spec\..*|.*(?:auth-session|storageState|session-storage).*\.json)$|\.(?:log|png|jpe?g|webp|webm|mp4|tar\.gz|tgz|zip)$/i.test(
+      name,
+    );
+  };
   const walk = (dir: string): string[] => {
     const out: string[] = [];
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (['node_modules', 'playwright-report', 'test-results'].includes(ent.name)) continue;
+      if (SKIP_DIRS.has(ent.name)) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) out.push(...walk(full));
-      else out.push(full);
+      else if (!isIgnoredRuntimeFile(ent.name)) out.push(full);
     }
     return out;
   };
+  assert.equal(isIgnoredRuntimeFile('.env'), true);
+  assert.equal(isIgnoredRuntimeFile('.env.example'), false);
+  assert.equal(isIgnoredRuntimeFile('results_20261213.json'), true);
+  assert.equal(isIgnoredRuntimeFile('hybrid-api.ts'), false);
+
   const files = walk(POC_ROOT);
   const forbidden = [
     {

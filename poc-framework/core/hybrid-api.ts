@@ -385,6 +385,7 @@ export class HybridSession {
   private readonly ownsSniffer: boolean;
   private context: APIRequestContext | null = null;
   private lastAuth: ExtractedBrowserAuth | null = null;
+  private lastSnifferCaptureCount = -1;
 
   constructor(page: Page, requestFactory: RequestFactory, config: HybridSessionConfig = {}) {
     this.page = page;
@@ -424,10 +425,39 @@ export class HybridSession {
       ignoreHTTPSErrors: this.config.ignoreHTTPSErrors ?? true,
     });
     this.lastAuth = auth;
+    this.lastSnifferCaptureCount = passiveSnap?.captureCount || 0;
     return auth;
   }
 
-  /** 返回最近一次同步的鉴权元信息（绝不含敏感 Token 原文，仅输出不可逆脱敏指纹与头名） */
+  /**
+   * 短等待页面发出首条携带真实鉴权头的业务 XHR 后刷新上下文（解决双通道免登刚落盘 domcontentloaded 时
+   * SPA 尚未发 XHR 导致过早冻结 sessionStorage 兜底快照的竞态；若已捕获则 0ms 立即返回）。
+   */
+  async waitForCapturedAuth(
+    opts: { timeoutMs?: number; intervalMs?: number } = {},
+  ): Promise<ExtractedBrowserAuth> {
+    const timeoutMs = opts.timeoutMs ?? 2_500;
+    const intervalMs = opts.intervalMs ?? 150;
+
+    if (this.sniffer) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() <= deadline) {
+        const snap = this.sniffer.snapshot();
+        if (snap.token) break;
+        if (Date.now() >= deadline) break;
+        await this.page.waitForTimeout?.(intervalMs);
+      }
+      const latestCount = this.sniffer.snapshot().captureCount;
+      if (!this.lastAuth || latestCount > this.lastSnifferCaptureCount) {
+        return this.refreshAuth();
+      }
+      return this.lastAuth;
+    }
+
+    return this.lastAuth || this.refreshAuth();
+  }
+
+  /** 返回当前最新鉴权元信息（实时融合被动嗅探器新捕获到的真流量头，绝不含明文 Token） */
   getAuthSummary(): {
     origin: string;
     hasToken: boolean;
@@ -438,19 +468,32 @@ export class HybridSession {
     passiveCaptureCount: number;
   } {
     const passiveSnap = this.sniffer ? this.sniffer.snapshot() : null;
+    const hasNewerPassive = Boolean(passiveSnap && passiveSnap.captureCount > this.lastSnifferCaptureCount);
+    const livePassiveToken = hasNewerPassive && passiveSnap?.token ? normalizeTokenValue(passiveSnap.token) : '';
+    const effectiveToken = livePassiveToken || this.lastAuth?.token || '';
+    const effectiveSource = livePassiveToken
+      ? `request-header:${passiveSnap?.tokenHeaderName || 'Authorization'}`
+      : this.lastAuth?.tokenSource || 'uninitialized';
+    const mergedHeaders = {
+      ...(this.lastAuth?.extraCapturedHeaders || {}),
+      ...(passiveSnap?.extraHeaders || {}),
+    };
+
     return {
       origin: this.lastAuth?.origin || '',
-      hasToken: Boolean(this.lastAuth?.token),
-      tokenSource: this.lastAuth?.tokenSource || 'uninitialized',
-      tokenFingerprint: this.lastAuth?.tokenFingerprint || 'none',
+      hasToken: Boolean(effectiveToken),
+      tokenSource: effectiveToken ? effectiveSource : this.lastAuth?.tokenSource || 'uninitialized',
+      tokenFingerprint: effectiveToken ? maskSecretFingerprint(effectiveToken) : this.lastAuth?.tokenFingerprint || 'none',
       cookieCount: this.lastAuth?.cookieCount || 0,
-      capturedHeaderNames: Object.keys(this.lastAuth?.extraCapturedHeaders || {}),
+      capturedHeaderNames: Object.keys(mergedHeaders),
       passiveCaptureCount: passiveSnap?.captureCount || 0,
     };
   }
 
   private async ensureContext(): Promise<APIRequestContext> {
-    if (!this.context) {
+    const liveCaptureCount = this.sniffer ? this.sniffer.snapshot().captureCount : 0;
+    const snifferAdvanced = Boolean(this.sniffer && liveCaptureCount > this.lastSnifferCaptureCount);
+    if (!this.context || snifferAdvanced) {
       await this.refreshAuth();
     }
     return this.context as APIRequestContext;

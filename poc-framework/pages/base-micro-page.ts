@@ -92,7 +92,8 @@ export class BaseMicroPage {
     // 若已传入 readyButtonRe，改由 waitForReadyScope 命中即放行，将固定 settleMs 压缩至 200ms 提速
     const defaultSettleMs = opts.readyButtonRe ? 200 : 1500;
     await navigateToModuleRoute(this.page, baseURL, route, { settleMs: opts.settleMs ?? defaultSettleMs });
-    const timeoutMs = opts.readyTimeoutMs ?? 20_000;
+    const envReadyMs = Number(process.env.POC_READY_TIMEOUT_MS || 0);
+    const timeoutMs = opts.readyTimeoutMs ?? Math.max(20_000, Number.isFinite(envReadyMs) ? envReadyMs : 0);
     if (opts.readyButtonRe) {
       return this.waitForReadyScope(
         (scope) => scope.getByRole('button', { name: opts.readyButtonRe as RegExp }).first(),

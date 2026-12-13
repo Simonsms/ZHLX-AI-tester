@@ -130,12 +130,15 @@ test.describe('微前端 PoC 现场验收套件（DrissionPage 架构精华 + Pl
     const healthPath = process.env.POC_API_HEALTH_PATH || '';
     test.skip(!healthPath, '未设置 POC_API_HEALTH_PATH（轻量只读业务接口路径），跳过 API 会话共享校验');
 
+    // 等待 SPA 首屏 XHR（已捕获则 0ms 返回）并刷新上下文，避免读取到登录刚落盘时的过期兜底快照
+    await api.waitForCapturedAuth({ timeoutMs: 2_500 });
     const authSummary = api.getAuthSummary();
     test.info().annotations.push({
       type: 'HYBRID_AUTH_SOURCE',
       description:
         `source=${authSummary.tokenSource} fp=${authSummary.tokenFingerprint} ` +
-        `cookies=${authSummary.cookieCount} extraHeaders=${authSummary.capturedHeaderNames.join(',') || 'none'}`,
+        `cookies=${authSummary.cookieCount} captures=${authSummary.passiveCaptureCount} ` +
+        `extraHeaders=${authSummary.capturedHeaderNames.join(',') || 'none'}`,
     });
 
     const res = await api.getJson(healthPath);
