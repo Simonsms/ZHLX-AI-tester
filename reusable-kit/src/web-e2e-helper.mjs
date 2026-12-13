@@ -649,6 +649,22 @@ export async function waitForMicroAppReady(page, opts = {}) {
 }
 
 /**
+ * 精准获取同 Frame 相对定位根：
+ *   - Page / 子 Frame 自身具有 url/mainFrame/parentFrame/childFrames 方法，必须返回自身（严禁调用 frame.page() 导致跨 frame 报错）；
+ *   - 仅当 scope 为 Locator（如 micro-app[name="..."]）时才调用 scope.page() 避免 filter({ has }) 重复拼接外层前缀。
+ */
+function sameFrameRelativeRoot(scope) {
+  if (!scope) return scope;
+  const isPageOrFrame =
+    typeof scope.url === 'function' ||
+    typeof scope.mainFrame === 'function' ||
+    typeof scope.parentFrame === 'function' ||
+    typeof scope.childFrames === 'function';
+  if (isPageOrFrame) return scope;
+  return typeof scope.page === 'function' ? scope.page() : scope;
+}
+
+/**
  * 前置树形末级叶子选择（如文档管理「文件类型」未选末级节点时「新增」按钮默认 is-disabled）
  */
 export async function pickTreeLeaf(scope, labelText, { waitMs = 1200 } = {}) {
@@ -656,9 +672,10 @@ export async function pickTreeLeaf(scope, labelText, { waitMs = 1200 } = {}) {
   await scrollCenterAndClick(trigger);
   await scope.waitForTimeout?.(waitMs);
 
+  const relRoot = sameFrameRelativeRoot(scope);
   const leaf = scope
     .locator('.el-tree-node__content')
-    .filter({ has: scope.locator('.el-tree-node__expand-icon.is-leaf') })
+    .filter({ has: relRoot.locator('.el-tree-node__expand-icon.is-leaf') })
     .last();
 
   if (await leaf.isVisible().catch(() => false)) {
@@ -693,8 +710,9 @@ export function locateInputByLabel(scope, labelText) {
  */
 export async function readFieldValidationError(scope, labelText) {
   const clean = String(labelText || '').trim();
+  const relRoot = sameFrameRelativeRoot(scope);
   const formItem = scope.locator('.el-form-item, [class*="form-item"]').filter({
-    has: scope.locator('.el-form-item__label, label', { hasText: clean }),
+    has: relRoot.locator('.el-form-item__label, label', { hasText: clean }),
   }).first();
 
   const selfErr = (
@@ -1215,10 +1233,11 @@ export async function ensureAppLoggedIn(context, page, opts = {}) {
  */
 export async function selectReadonlyOption(scope, labelText, optionText = '', { timeout = 10000 } = {}) {
   const clean = String(labelText || '').trim();
+  const relRoot = sameFrameRelativeRoot(scope);
   const selectContainer = clean
     ? scope
         .locator('.el-form-item, [class*="form-item"]')
-        .filter({ has: scope.locator('.el-form-item__label, label', { hasText: clean }) })
+        .filter({ has: relRoot.locator('.el-form-item__label, label', { hasText: clean }) })
         .locator('.el-select')
         .first()
     : scope.locator('.el-select').first();
@@ -1309,7 +1328,10 @@ export async function waitForToastMatch(page, pattern, { timeoutMs = 5000, inter
 
   while (Date.now() <= deadline) {
     const domTexts = await page.locator('.el-message').allTextContents().catch(() => []);
-    const recorded = await page.evaluate(() => (Array.isArray(window.__WB_MSGS__) ? window.__WB_MSGS__ : [])).catch(() => []);
+    const recordedRaw = await page
+      .evaluate(() => (Array.isArray(window.__WB_MSGS__) ? window.__WB_MSGS__ : []))
+      .catch(() => []);
+    const recorded = Array.isArray(recordedRaw) ? recordedRaw : [];
     lastMsgs = Array.from(
       new Set([...domTexts, ...recorded].map((s) => String(s || '').replace(/\s+/g, ' ').trim()).filter(Boolean)),
     );
