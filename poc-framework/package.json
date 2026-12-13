@@ -1,6 +1,6 @@
 {
   "name": "web-e2e-poc-framework",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "借鉴 DrissionPage 核心工程精华（跨 Realm 沙箱驱动 / UI+API 共享会话 / CDP 热接管 / 极简 POM）的 Playwright TypeScript PoC 框架，融合 V1.0 22 条微前端排坑纪律与防假绿红线",
