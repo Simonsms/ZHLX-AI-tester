@@ -28,15 +28,15 @@ ZHLX-AI-tester/
 │   ├── architecture.md                              # 5 层技术栈与 ADR-01 ~ ADR-09 架构决策
 │   ├── microapp-pitfalls-playbook.md                # 企业微前端 22 大实测排坑手册（P1~P22）
 │   └── drissionpage-poc-guide.md                    # PoC 选型调研、架构融合与 6 项现场验收指南
-├── poc-framework/                                   # [V1.1 合入] DrissionPage 精华 + Playwright TS 封装层（11/11 离线自检）
-│   ├── core/                                        # MicroAppDriver / HybridSession / CDP Fixtures
-│   ├── components/                                  # ElementPlusAdapter（Teleport/只读下拉/自错隔离/双通道 Toast）
-│   ├── pages/                                       # BaseMicroPage 极简 POM 基类 + DemoEntityPage 样板
+├── poc-framework/                                   # [V1.1+] DrissionPage 精华 + Playwright TS 封装层（15/15 离线自检）
+│   ├── core/                                        # MicroAppDriver / HybridSession(四通道嗅探) / SeedLedger / VisualFallback / CDP Fixtures
+│   ├── components/                                  # ElementPlusAdapter（Teleport/只读下拉/防分页器与跨字段假绿/双通道 Toast）
+│   ├── pages/                                       # BaseMicroPage 极简 POM 基类 + DemoEntityPage（含 API Seed 提速样板）
 │   ├── tests/                                       # auth.setup.ts + 6 项现场验收 poc-verify.spec.ts
-│   └── test/selftest.ts                             # 零浏览器/零网络离线单元测试 + 脱敏扫描
+│   └── test/selftest.ts                             # 零浏览器/零网络离线单元测试 + 35B 护栏与脱敏扫描
 ├── pilot-kit/
 │   ├── 00-测试同事快速上手手册.md                     # 测试同事一键装机与填空卡片手册
-│   ├── init.sh                                      # 自动探测 Node/浏览器 + 无损合并 MCP/Skill 初始化脚本
+│   ├── init.sh                                      # 自动探测 Node/浏览器 + 无损合并 MCP/全量 Skill 初始化脚本
 │   ├── save-auth.sh                                 # 一键保存双通道免登录态（cookies + storage）
 │   ├── run-test.sh                                  # 一键运行 --repeat-each 0 算力回归脚本
 │   └── cases/                                       # 人工冻结核心断言与脚本映射台账模板
@@ -46,7 +46,8 @@ ZHLX-AI-tester/
 │   └── day2_smoke_chrome.mjs                        # 10 秒本机 Chrome 驱动最小冒烟脚本
 ├── workbuddy/
 │   ├── mcp.example.json                             # WorkBuddy 离线 Playwright MCP 配置模板
-│   └── skills/enterprise-web-e2e/SKILL.md           # WorkBuddy 团队共享技能 v1.1（可直接导入）
+│   ├── experts/web-e2e-qa-expert/                   # WorkBuddy 领域专家包（固化红线 + 5 小 Skill 路由 + MCP 点名避坑）
+│   └── skills/                                      # v1.2 模块化技能族（总入口 + 5 个 ≤100 行按需子技能，适配 35B 护栏）
 └── reusable-kit/                                    # 零依赖核心零件库（13/13 离线自检通过）
     ├── package.json
     ├── README.md

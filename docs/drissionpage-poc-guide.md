@@ -49,20 +49,22 @@ poc-framework/
 ├── start-chrome-cdp.sh           # 一键启动 9222 远程调试 Chrome（Linux/麒麟/macOS）
 ├── run-poc.sh                    # 一键离线执行 --selftest / CDP 热调试 / 批量回归（零 npx）
 ├── core/
-│   ├── cdp-helper.ts             # CDP 多标签页精准匹配（不关用户 Chrome）
-│   ├── fixtures.ts               # 统一 Fixture 入口：注入 appPage / driver / ep / api / auditor
+│   ├── cdp-helper.ts             # CDP 多标签页精准匹配（不关用户 Chrome）+ ensureLocalNoProxy
+│   ├── fixtures.ts               # 统一 Fixture 入口：appPage / driver / ep / api / ledger / visual / auditor + 多角色快照
 │   ├── micro-app-driver.ts       # 沙箱交互层：safeClick / safeFill / clickAndWaitApi
-│   └── hybrid-api.ts             # UI+API 全通道会话共享 + AUTO_ 安全清理护栏
+│   ├── hybrid-api.ts             # UI+API 四通道共享会话（含 page.on('request') 被动嗅探与脱敏指纹）+ AUTO_ 安全清理护栏
+│   ├── seed-ledger.ts            # AUTO_ 造数台账、LIFO 逆序回滚与 HAR/cURL 脱敏造数解析器
+│   └── visual-fallback.ts        # 按需懒加载 Midscene 局部视觉兜底插件（PlaywrightAgent(appPage, cache)，禁 aiAct/aiAssert）
 ├── components/
-│   └── element-plus.ts           # Element Plus Teleport 下拉 / 只读下拉 / 自错隔离 / 双通道 Toast
+│   └── element-plus.ts           # Element Plus Teleport 下拉 / 只读下拉 / 防分页器与跨字段假绿 / 自错隔离 / 双通道 Toast
 ├── pages/
 │   ├── base-micro-page.ts        # MicroAppPage 基类（作用域隔离 + 极简语义 DSL + 防假绿草稿保存）
-│   └── demo-entity.page.ts       # <50 行极简业务 Page Object 样板（全参数化）
+│   └── demo-entity.page.ts       # 极简业务 Page Object 样板（含 UI 草稿保存 + API Seed 深链提速双范例）
 ├── tests/
 │   ├── auth.setup.ts             # 全局双通道免登录态生成（.auth/app-auth.json）
 │   └── poc-verify.spec.ts        # 6 项现场验收 Checklist 验证套件
 └── test/
-    └── selftest.ts               # 零浏览器/零网络离线单元测试（11/11 PASS）
+    └── selftest.ts               # 零浏览器/零网络离线单元测试 + 35B 护栏与脱敏扫描（15/15 PASS）
 ```
 
 ---

@@ -10,10 +10,18 @@ import { fileURLToPath } from 'node:url';
 import { MicroAppDriver } from '../core/micro-app-driver.ts';
 import {
   HybridSession,
+  PassiveHeaderSniffer,
+  maskSecretFingerprint,
   normalizeTokenValue,
   extractBrowserAuth,
   buildAuthHeaders,
 } from '../core/hybrid-api.ts';
+import {
+  SeedLedger,
+  parseCurlToSeedSpec,
+  extractApiStepsFromHar,
+} from '../core/seed-ledger.ts';
+import { VisualFallbackAdapter } from '../core/visual-fallback.ts';
 import { resolveCdpTargetPage, ensureLocalNoProxy } from '../core/cdp-helper.ts';
 import {
   ElementPlusAdapter,
@@ -595,6 +603,282 @@ await runTest('BaseMicroPage: subAppName keep-alive 作用域隔离 + 高危动�
   });
   assert.equal(draftRes.saved, false);
   assert.equal(draftRes.suspectBug, true);
+});
+
+await runTest('HybridSession (阶段 1.5 四通道嗅探): page.on(request) 补盲内存态 Token + 自定义租户头 + 脱敏指纹 + 释放解绑', async () => {
+  const fp = maskSecretFingerprint('secret-in-memory-jwt-999');
+  assert.match(fp, /^len=24,sha256:[a-f0-9]{8}$/);
+  assert.equal(fp.includes('secret-in-memory'), false);
+  assert.equal(maskSecretFingerprint(''), 'none');
+
+  let requestHandler: ((req: any) => void) | null = null;
+  let offCalled = false;
+  const memoryOnlyPage: any = {
+    url: () => 'http://example.local/app/dashboard',
+    evaluate: async () => ({ raw: '', source: 'none' }),
+    context: () => ({ cookies: async () => [] }),
+    on: (ev: string, fn: any) => {
+      if (ev === 'request') requestHandler = fn;
+    },
+    off: (ev: string, fn: any) => {
+      if (ev === 'request' && fn === requestHandler) offCalled = true;
+    },
+  };
+
+  let capturedHeaders: Record<string, string> = {};
+  const mockFactory = {
+    newContext: async (opts: any) => {
+      capturedHeaders = opts.extraHTTPHeaders || {};
+      return {
+        get: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        post: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        put: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        delete: async () => ({ ok: () => true, status: () => 200, url: () => '', text: async () => '{}' }),
+        dispose: async () => {},
+      } as any;
+    },
+  };
+
+  const session = new HybridSession(memoryOnlyPage, mockFactory);
+  assert.ok(requestHandler, '构造 HybridSession 时应自动挂载 page.on(request)');
+
+  // 静态图片请求应被忽略
+  (requestHandler as any)({
+    url: () => 'http://example.local/assets/logo.png',
+    resourceType: () => 'image',
+    headers: () => ({ authorization: 'Bearer wrong-static-token' }),
+  });
+
+  // 业务 XHR 携带仅驻留内存的 Bearer Token 与 X-Tenant-Id
+  (requestHandler as any)({
+    url: () => 'http://example.local/api/demo/list',
+    resourceType: () => 'xhr',
+    headers: () => ({
+      authorization: 'Bearer mem-pinia-token-888',
+      'x-tenant-id': 'tenant-demo-01',
+      'x-org-id': 'org-09',
+    }),
+  });
+
+  const auth = await session.refreshAuth();
+  assert.equal(auth.token, 'mem-pinia-token-888');
+  assert.equal(auth.tokenSource, 'request-header:authorization');
+  assert.equal(capturedHeaders.Authorization, 'Bearer mem-pinia-token-888');
+  assert.equal(capturedHeaders['x-tenant-id'], 'tenant-demo-01');
+  assert.equal(capturedHeaders['x-org-id'], 'org-09');
+
+  const summary = session.getAuthSummary();
+  assert.equal(summary.hasToken, true);
+  assert.equal(summary.passiveCaptureCount, 1);
+  assert.ok(summary.capturedHeaderNames.includes('x-tenant-id'));
+  assert.equal(summary.tokenFingerprint.includes('mem-pinia-token'), false);
+
+  const sniffer = new PassiveHeaderSniffer(memoryOnlyPage);
+  sniffer.ingestHeaders({ 'X-Token': 'direct-x-token', 'X-Tenant-Id': 't2' }, 'http://example.local/api/a');
+  assert.equal(sniffer.snapshot().token, 'direct-x-token');
+
+  await session.dispose();
+  assert.equal(offCalled, true, 'dispose() 必须解绑 page.off(request) 防止监听泄漏');
+});
+
+await runTest('SeedLedger (阶段 1.5 造数与清理): AUTO_ 护栏 + LIFO 逆序回滚 + cURL/HAR 脱敏解析', async () => {
+  const ops: string[] = [];
+  const mockClient: any = {
+    postJson: async (ep: string, payload: any) => {
+      ops.push(`POST:${ep}`);
+      const id = ep.includes('child') ? 'child-2' : 'parent-1';
+      return { ok: true, status: 200, url: ep, data: { data: { id } }, rawText: '', response: {} as any };
+    },
+    safeDeleteAutoRecord: async (ep: string, label: string) => {
+      if (!label.startsWith('AUTO_')) throw new Error('安全拦截');
+      ops.push(`DELETE:${ep}:${label}`);
+      return { ok: true, status: 200, url: ep, data: { ok: true }, rawText: '', response: {} as any };
+    },
+  };
+
+  const ledger = new SeedLedger(mockClient);
+  assert.throws(
+    () =>
+      ledger.track({
+        entityType: 'order',
+        recordNameOrCode: '生产订单_001',
+        deleteEndpoint: '/api/order/1',
+      }),
+    /安全拦截/,
+  );
+
+  await ledger.seedAndTrack({
+    entityType: 'parent',
+    createEndpoint: '/api/parent/create',
+    payload: { name: 'AUTO_WB_PARENT' },
+    recordNameOrCode: 'AUTO_WB_PARENT',
+    extractId: (res: any) => res.data.data.id,
+    buildDeleteEndpoint: (id) => `/api/parent/${id}`,
+  });
+  await ledger.seedAndTrack({
+    entityType: 'child',
+    createEndpoint: '/api/child/create',
+    payload: { name: 'AUTO_WB_CHILD' },
+    recordNameOrCode: 'AUTO_WB_CHILD',
+    extractId: (res: any) => res.data.data.id,
+    buildDeleteEndpoint: (id) => `/api/child/${id}`,
+  });
+  assert.equal(ledger.list().length, 2);
+
+  const rollback = await ledger.rollbackAll();
+  assert.equal(rollback.total, 2);
+  assert.equal(rollback.succeeded, 2);
+  assert.equal(rollback.failed, 0);
+  // 严格 LIFO：先删 child-2，再删 parent-1
+  assert.deepEqual(ops.slice(2), [
+    'DELETE:/api/child/child-2:AUTO_WB_CHILD',
+    'DELETE:/api/parent/parent-1:AUTO_WB_PARENT',
+  ]);
+  assert.equal(ledger.formatPendingSummary(), 'empty');
+
+  const curl = `curl 'http://example.local/api/demo/draft?v=1' -H 'Authorization: Bearer secret-xyz' -H 'Cookie: sid=1' -H 'X-Tenant-Id: t01' --data-raw '{"code":"AUTO_WB_1"}'`;
+  const parsedCurl = parseCurlToSeedSpec(curl);
+  assert.equal(parsedCurl.method, 'POST');
+  assert.equal(parsedCurl.endpoint, '/api/demo/draft?v=1');
+  assert.deepEqual(parsedCurl.payload, { code: 'AUTO_WB_1' });
+  assert.equal(parsedCurl.safeHeaders['X-Tenant-Id'], 't01');
+  assert.equal('Authorization' in parsedCurl.safeHeaders, false);
+  assert.ok(parsedCurl.strippedSensitiveHeaders.includes('Authorization'));
+  assert.ok(parsedCurl.strippedSensitiveHeaders.includes('Cookie'));
+
+  const harSteps = extractApiStepsFromHar({
+    log: {
+      entries: [
+        { request: { method: 'GET', url: 'http://example.local/api/demo/list', headers: [] } },
+        {
+          request: {
+            method: 'POST',
+            url: 'http://example.local/api/demo/save',
+            headers: [
+              { name: 'Authorization', value: 'Bearer secret-har' },
+              { name: 'X-Tenant-Id', value: 't02' },
+            ],
+            postData: { text: '{"name":"AUTO_WB_HAR"}' },
+          },
+        },
+      ],
+    },
+  });
+  assert.equal(harSteps.length, 1);
+  assert.equal(harSteps[0].endpoint, '/api/demo/save');
+  assert.equal('Authorization' in harSteps[0].safeHeaders, false);
+  assert.equal(harSteps[0].safeHeaders['X-Tenant-Id'], 't02');
+});
+
+await runTest('VisualFallbackAdapter (阶段 1.5 ADR-05): 默认关闭 0 开销 + 高危拦截 + 静态缓存/动态禁缓存 + 指纹去重 + 重试与预算熔断', async () => {
+  const clickedCoords: Array<[number, number]> = [];
+  const factoryCalls: Array<{ cache: unknown; replanningCycleLimit: number }> = [];
+  let locateInvokeCount = 0;
+  let queryInvokeCount = 0;
+
+  const mockPage: any = {
+    url: () => 'http://example.local/app/canvas-report',
+    waitForTimeout: async () => {},
+    waitForResponse: async () => ({ url: () => 'http://example.local/api/chart/export', status: () => 200 }),
+    mouse: {
+      click: async (x: number, y: number) => {
+        clickedCoords.push([x, y]);
+      },
+    },
+  };
+
+  // 1) 默认关闭时 0 模块加载，直接报错提示
+  const disabledAdapter = new VisualFallbackAdapter(mockPage, { enabled: false });
+  await assert.rejects(() => disabledAdapter.visualLocateClick('图表刷新图标'), /未启用/);
+  assert.equal(disabledAdapter.getMetrics().calls, 0);
+
+  // 2) 启用并注入 mock agentFactory 验证全部护栏
+  const adapter = new VisualFallbackAdapter(mockPage, {
+    enabled: true,
+    cacheId: 'canvas-spec',
+    cacheStrategy: 'read-write',
+    maxRetries: 20, // 必须被硬封顶到 2
+    maxCallsPerTest: 3,
+    agentFactory: async (_p, opts) => {
+      factoryCalls.push({ cache: opts.cache, replanningCycleLimit: opts.replanningCycleLimit });
+      return {
+        aiLocate: async () => {
+          locateInvokeCount += 1;
+          return { center: [320, 180] };
+        },
+        aiQuery: async () => {
+          queryInvokeCount += 1;
+          return '  88.5%  ';
+        },
+        destroy: async () => {},
+      };
+    },
+  });
+
+  // 高危文案必须直接安全拦截（不消耗视觉预算）
+  await assert.rejects(() => adapter.visualLocateClick('点击底部提交按钮'), /安全拦截/);
+  assert.equal(adapter.getMetrics().calls, 0);
+
+  // 首次 locate：启用静态缓存、replanningCycleLimit 硬压为 2、经 Playwright mouse.click 点击并校验 API
+  const r1 = await adapter.visualLocateClick('右上角图表刷新图标', { waitApiPattern: /\/api\/chart\/export/ });
+  assert.deepEqual(r1.center, [320, 180]);
+  assert.equal(r1.dedupReused, false);
+  assert.equal(r1.apiMatched, true);
+  assert.equal(r1.apiStatus, 200);
+  assert.deepEqual(clickedCoords[0], [320, 180]);
+  assert.equal(factoryCalls[0].replanningCycleLimit, 2);
+  assert.deepEqual(factoryCalls[0].cache, { strategy: 'read-write', id: 'canvas-spec' });
+
+  // 同 URL + 同描述二次 locate：命中状态指纹去重，不重复调 VLM！
+  const r2 = await adapter.visualLocateClick('右上角图表刷新图标');
+  assert.equal(r2.dedupReused, true);
+  assert.equal(locateInvokeCount, 1);
+
+  // 动态 visualQuery：强制 cache: false 独立 Agent + sanitize 清洗
+  const q1 = await adapter.visualQuery<string>('读取柱状图达成率数值', {
+    sanitize: (raw) => String(raw).replace(/[^0-9.%]/g, ''),
+  });
+  assert.equal(q1.value, '88.5%');
+  assert.equal(factoryCalls[1].cache, false);
+  assert.equal(queryInvokeCount, 1);
+
+  // 第 3 次视觉调用（不同 prompt）命中上限，第 4 次触发预算熔断
+  await adapter.visualQuery('读取折线图峰值');
+  await assert.rejects(() => adapter.visualQuery('读取第4个指标'), /预算熔断/);
+
+  const metrics = adapter.getMetrics();
+  assert.equal(metrics.calls, 3);
+  assert.equal(metrics.dedupHits, 1);
+  assert.equal(metrics.maxRetries, 2);
+  await adapter.destroy();
+});
+
+await runTest('WorkBuddy 专家与 5 小颗粒 Skill (阶段 1.5): 目录完整性 + ≤100 行 35B 上下文护栏 + 全量脱敏扫描', () => {
+  const repoRoot = path.resolve(POC_ROOT, '..');
+  const expectedFiles: Array<{ rel: string; maxLines: number }> = [
+    { rel: 'workbuddy/experts/web-e2e-qa-expert/EXPERT.md', maxLines: 80 },
+    { rel: 'workbuddy/experts/web-e2e-qa-expert/README.md', maxLines: 60 },
+    { rel: 'workbuddy/skills/enterprise-web-e2e/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-explore-plan/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-gen-spec/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-run-verify/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-heal-triage/SKILL.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-perf-diagnose/SKILL.md', maxLines: 80 },
+    { rel: 'workbuddy/skills/web-e2e-perf-diagnose/causes.md', maxLines: 100 },
+    { rel: 'workbuddy/skills/web-e2e-perf-diagnose/examples.md', maxLines: 55 },
+  ];
+  const forbiddenRe = new RegExp(
+    ['ne' + 'xp', 'build' + 'item', 'resource/' + 'item', 'mat' + 'Warehouse', 'mat' + 'Department', 'zhlx-' + 'ui', 'zhlx-' + 'llm', '推送B' + 'IP'].join('|'),
+    'i',
+  );
+  for (const item of expectedFiles) {
+    const full = path.join(repoRoot, item.rel);
+    assert.equal(fs.existsSync(full), true, `缺失 WorkBuddy 交付文件: ${item.rel}`);
+    const content = fs.readFileSync(full, 'utf8');
+    const lines = content.split(/\r?\n/).length;
+    assert.ok(lines <= item.maxLines, `${item.rel} 行数 ${lines} 超出 35B 护栏上限 ${item.maxLines}`);
+    assert.equal(forbiddenRe.test(content), false, `WorkBuddy 文件命中未脱敏标识: ${item.rel}`);
+  }
 });
 
 await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描', () => {

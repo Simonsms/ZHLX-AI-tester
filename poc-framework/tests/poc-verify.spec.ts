@@ -132,7 +132,9 @@ test.describe('微前端 PoC 现场验收套件（DrissionPage 架构精华 + Pl
     const authSummary = api.getAuthSummary();
     test.info().annotations.push({
       type: 'HYBRID_AUTH_SOURCE',
-      description: `source=${authSummary.tokenSource} cookies=${authSummary.cookieCount}`,
+      description:
+        `source=${authSummary.tokenSource} fp=${authSummary.tokenFingerprint} ` +
+        `cookies=${authSummary.cookieCount} extraHeaders=${authSummary.capturedHeaderNames.join(',') || 'none'}`,
     });
 
     const res = await api.getJson(healthPath);

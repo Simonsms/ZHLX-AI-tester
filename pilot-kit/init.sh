@@ -172,6 +172,10 @@ if [[ -d "$SRC_ROOT/workbuddy/skills" ]]; then
 elif [[ -d "$SRC_ROOT/workbuddy-skill" ]]; then
   cp -r "$SRC_ROOT/workbuddy-skill/." "$WORK_DIR/workbuddy-skill/"
 fi
+if [[ -d "$SRC_ROOT/workbuddy/experts" ]]; then
+  mkdir -p "$WORK_DIR/workbuddy-experts"
+  cp -r "$SRC_ROOT/workbuddy/experts/." "$WORK_DIR/workbuddy-experts/"
+fi
 [[ -d "$SRC_ROOT/docs" ]] && cp -r "$SRC_ROOT/docs/." "$WORK_DIR/docs/"
 [[ -d "$SRC_ROOT/tools" ]] && cp -r "$SRC_ROOT/tools/." "$WORK_DIR/tools/"
 
@@ -302,9 +306,15 @@ if [[ "$AUTO_WORKBUDDY" -eq 1 && -d "$WB_HOME" ]]; then
   ' "$WB_MCP_FILE" "$WORK_DIR/workbuddy-mcp.generated.json"
   echo "  [OK] 已无损合并 playwright MCP 到 $WB_MCP_FILE（保留你原有其他 MCP 配置）"
 
-  mkdir -p "$WB_HOME/skills/enterprise-web-e2e"
-  cp -r "$WORK_DIR/workbuddy-skill/enterprise-web-e2e/." "$WB_HOME/skills/enterprise-web-e2e/"
-  echo "  [OK] 已同步团队技能到 $WB_HOME/skills/enterprise-web-e2e/"
+  SYNCED_SKILLS=()
+  for sdir in "$WORK_DIR"/workbuddy-skill/*; do
+    [[ -d "$sdir" && -f "$sdir/SKILL.md" ]] || continue
+    sname="$(basename "$sdir")"
+    mkdir -p "$WB_HOME/skills/$sname"
+    cp -r "$sdir/." "$WB_HOME/skills/$sname/"
+    SYNCED_SKILLS+=("$sname")
+  done
+  echo "  [OK] 已同步 ${#SYNCED_SKILLS[@]} 个团队技能到 $WB_HOME/skills/ (${SYNCED_SKILLS[*]:-none})"
   WB_AUTO_APPLIED=1
 else
   echo "  [INFO] 未自动写入 ~/.workbuddy（目录不存在或传了 --no-auto-workbuddy），已生成手工配置文件供复制。"
