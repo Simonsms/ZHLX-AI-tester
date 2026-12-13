@@ -16,12 +16,14 @@ import {
   createApiAuditor,
   loadDualAuthState,
 } from '../../reusable-kit/src/web-e2e-helper.mjs';
-import { resolveCdpTargetPage, ensureLocalNoProxy } from './cdp-helper.ts';
+import { resolveCdpTargetPage, ensureNoProxyHosts } from './cdp-helper.ts';
 import { MicroAppDriver } from './micro-app-driver.ts';
-import { HybridSession, createHybridSession } from './hybrid-api.ts';
+import { HybridSession, PassiveHeaderSniffer, createHybridSession } from './hybrid-api.ts';
 import { SeedLedger } from './seed-ledger.ts';
 import { VisualFallbackAdapter } from './visual-fallback.ts';
 import { ElementPlusAdapter } from '../components/element-plus.ts';
+
+const PAGE_SNIFFER_MAP = new WeakMap<Page, PassiveHeaderSniffer>();
 
 export type ApiAuditor = ReturnType<typeof createApiAuditor>;
 
@@ -74,26 +76,39 @@ export const test = base.extend<PocFixtures>({
 
   appPage: async ({ context, page, authRole }, use) => {
     const cdpUrl = process.env.DEBUG_CDP || process.env.TEST_CDP_URL || '';
+    const baseURL = process.env.APP_BASE_URL || process.env.TEST_BASE_URL || '';
+
+    // 统一豁免本地环回（127.0.0.1/localhost）及目标内网业务域名，防沙箱代理返 502
+    ensureNoProxyHosts([cdpUrl, baseURL, process.env.API_BASE_URL]);
 
     if (cdpUrl) {
-      // 免疫内网 http_proxy 劫持 127.0.0.1:9222 导致 connectOverCDP 报 404/502
-      ensureLocalNoProxy(cdpUrl);
       const browser = await chromium.connectOverCDP(cdpUrl);
       const { page: activePage } = await resolveCdpTargetPage(browser, {
         targetRoute: process.env.POC_TARGET_ROUTE || process.env.POC_LIST_ROUTE || '',
-        baseURL: process.env.APP_BASE_URL || '',
+        baseURL,
       });
+      const sniffer = new PassiveHeaderSniffer(activePage);
+      sniffer.start();
+      PAGE_SNIFFER_MAP.set(activePage, sniffer);
       await installToastRecorder(activePage).catch(() => {});
-      await use(activePage);
+      try {
+        await use(activePage);
+      } finally {
+        sniffer.stop();
+        PAGE_SNIFFER_MAP.delete(activePage);
+      }
       // 接管模式严禁关闭用户日常 Chrome 实例，仅释放控制权
       return;
     }
 
-    // 标准隔离模式：常驻清引导遮罩（P1/P16）+ Toast 记录器（P22）+ 双通道免重登（P18）
+    // 标准隔离模式：在登录与首屏加载之前先挂被动嗅探器，完整捕获真实 XHR authorization + tenant-id
+    const sniffer = new PassiveHeaderSniffer(page);
+    sniffer.start();
+    PAGE_SNIFFER_MAP.set(page, sniffer);
+
     await installGuideBlocker(context);
     await installToastRecorder(page);
 
-    const baseURL = process.env.APP_BASE_URL || process.env.TEST_BASE_URL || '';
     const authFile = resolveRoleAuthFile(authRole);
     const hasAuth = Boolean(loadDualAuthState(authFile));
     const hasCreds = Boolean(
@@ -101,22 +116,27 @@ export const test = base.extend<PocFixtures>({
         (process.env.APP_PASS || process.env.TEST_PASSWORD),
     );
 
-    if (baseURL && (hasAuth || hasCreds)) {
-      const loginRes = await ensureAppLoggedIn(context, page, {
-        baseURL,
-        authFile,
-        headless: process.env.TEST_HEADLESS !== 'false',
-        submitRetries: 3,
-      });
-      expect(loginRes.ok, `双通道免登/登录失败：${loginRes.message}`).toBe(true);
-    } else if (baseURL) {
-      const entry = process.env.POC_LIST_ROUTE
-        ? new URL(process.env.POC_LIST_ROUTE, baseURL).href
-        : baseURL;
-      await page.goto(entry, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    }
+    try {
+      if (baseURL && (hasAuth || hasCreds)) {
+        const loginRes = await ensureAppLoggedIn(context, page, {
+          baseURL,
+          authFile,
+          headless: process.env.TEST_HEADLESS !== 'false',
+          submitRetries: 3,
+        });
+        expect(loginRes.ok, `双通道免登/登录失败：${loginRes.message}`).toBe(true);
+      } else if (baseURL) {
+        const entry = process.env.POC_LIST_ROUTE
+          ? new URL(process.env.POC_LIST_ROUTE, baseURL).href
+          : baseURL;
+        await page.goto(entry, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      }
 
-    await use(page);
+      await use(page);
+    } finally {
+      sniffer.stop();
+      PAGE_SNIFFER_MAP.delete(page);
+    }
   },
 
   driver: async ({ appPage }, use) => {
@@ -128,9 +148,11 @@ export const test = base.extend<PocFixtures>({
   },
 
   api: async ({ appPage, playwright }, use) => {
+    const preAttachedSniffer = PAGE_SNIFFER_MAP.get(appPage);
     const session = await createHybridSession(appPage, playwright.request, {
       baseURL: process.env.API_BASE_URL || process.env.APP_BASE_URL || undefined,
       enablePassiveSniffer: true,
+      sniffer: preAttachedSniffer,
     });
     try {
       await use(session);

@@ -99,8 +99,9 @@ test.describe('微前端 PoC 现场验收套件（DrissionPage 架构精华 + Pl
         ? await pageObj.open(process.env.POC_LIST_ROUTE)
         : await pageObj.resolveScope();
 
-    // 前置可用性预检：若确认目标标签实际对应的是文本输入框(.el-input)而非下拉框(.el-select)，显式跳过避免无意义回退或误判
-    const probe = await pageObj.probeSelect(scope, selectLabel, { timeoutMs: 3_000 });
+    // 前置可用性预检：默认 12s 覆盖真机微前端子应用冷挂载（~5s），命中 select 或 input-not-select 立即返回
+    const readyTimeoutMs = Math.max(3_000, Number(process.env.POC_READY_TIMEOUT_MS || 12_000));
+    const probe = await pageObj.probeSelect(scope, selectLabel, { timeoutMs: readyTimeoutMs });
     if (probe.detectedKind === 'input-not-select') {
       const reason = `标签「${selectLabel}」在当前页面对应文本输入框(.el-input)而非下拉框(.el-select)，已排除分页器并跳过 Checklist-4；请换用含下拉的页面或标签验证`;
       test.info().annotations.push({ type: 'SELECT_SKIP_REASON', description: reason });

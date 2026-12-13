@@ -92,9 +92,22 @@ done
 cd "$POC_DIR"
 export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 export NODE_PATH="$PW_MODULES${NODE_PATH:+:$NODE_PATH}"
-# 免疫企业内网 http_proxy 劫持 127.0.0.1 CDP 握手（防止 connectOverCDP 返回 404/502）
-export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
-export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+# 免疫企业/沙箱 http_proxy 劫持本地 CDP（127.0.0.1）与内网业务域名（自动纳入 APP_BASE_URL/API_BASE_URL 主机名与 APP_NO_PROXY_DOMAINS）
+EXTRA_NO_PROXY="$("$NODE_BIN" -e '
+  const items = ["127.0.0.1", "localhost"];
+  const rawList = [process.env.APP_BASE_URL, process.env.TEST_BASE_URL, process.env.API_BASE_URL, ...(process.env.APP_NO_PROXY_DOMAINS || "").split(",")];
+  for (const r of rawList) {
+    const s = String(r || "").trim();
+    if (!s) continue;
+    let h = "";
+    if (/^https?:\/\//i.test(s)) { try { h = new URL(s).hostname.toLowerCase(); } catch {} }
+    else { h = s.replace(/^\\+/, "").split("/")[0].split(":")[0].trim().toLowerCase(); }
+    if (h && !items.includes(h)) items.push(h);
+  }
+  process.stdout.write(items.join(","));
+')"
+export NO_PROXY="${EXTRA_NO_PROXY}${NO_PROXY:+,$NO_PROXY}"
+export no_proxy="${EXTRA_NO_PROXY}${no_proxy:+,$no_proxy}"
 
 MODE="isolated-dual-auth"
 if [[ -n "${DEBUG_CDP:-${TEST_CDP_URL:-}}" ]]; then

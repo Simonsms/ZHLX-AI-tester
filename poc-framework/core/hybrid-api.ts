@@ -64,6 +64,8 @@ export interface HybridSessionConfig extends AuthExtractionOptions {
   ignoreHTTPSErrors?: boolean;
   /** 是否自动挂载 Playwright 原生 page.on('request') 被动请求头嗅探（默认 true） */
   enablePassiveSniffer?: boolean;
+  /** 可选由外部（如 fixtures.ts 在登录前）预挂载的嗅探器，复用其登录/首屏期间捕获的真实 XHR 头 */
+  sniffer?: PassiveHeaderSniffer;
 }
 
 const DEFAULT_TOKEN_KEYS = [
@@ -188,6 +190,10 @@ export class PassiveHeaderSniffer {
       if (!val) continue;
 
       if (this.tokenHeaderSet.has(lower)) {
+        // 忽略 OAuth2 登录换票阶段的 Basic 客户端凭据，避免污染真实用户会话 Bearer Token
+        if (lower === 'authorization' && /^Basic\s+/i.test(val)) {
+          continue;
+        }
         const stripped = val.replace(/^Bearer\s+/i, '').trim();
         if (stripped) {
           this.captured.token = stripped;
@@ -233,8 +239,11 @@ export class PassiveHeaderSniffer {
 }
 
 /**
- * 从当前已登录浏览器页面四通道提取鉴权信息：
- *   sessionStorage → localStorage → cookies → page.on('request') 被动嗅探快照。
+ * 从当前已登录浏览器页面四通道提取鉴权信息（真流量最高权威）：
+ *   1) page.on('request') 被动嗅探到的真实业务 XHR 鉴权头（最高优先，防前端 sessionStorage 存非 API 包装值）；
+ *   2) sessionStorage（P18，静止页面兜底）；
+ *   3) localStorage；
+ *   4) cookies。
  * 严禁打印 token 明文，仅返回 tokenSource 键名与不可逆脱敏指纹供排障定位。
  */
 export async function extractBrowserAuth(
@@ -258,49 +267,59 @@ export async function extractBrowserAuth(
     origin = '';
   }
 
-  const storageHit = await page
-    .evaluate((keys: string[]) => {
-      const scanStorage = (store: Storage, storeName: string) => {
-        // 1) 精确命中优先键
-        for (const k of keys) {
-          const v = store.getItem(k);
-          if (v && v.trim()) return { raw: v, source: `${storeName}:${k}` };
-        }
-        // 2) 智能后缀/关键字匹配（兼容 <prefix>:token 等命名，排除 refresh_token）
-        for (let i = 0; i < store.length; i++) {
-          const k = store.key(i);
-          if (!k) continue;
-          if (/refresh/i.test(k)) continue;
-          if (/(?:^|[:_.-])(access_?token|auth_?token|token)$/i.test(k)) {
-            const v = store.getItem(k);
-            if (v && v.trim()) return { raw: v, source: `${storeName}:${k}` };
-          }
-        }
-        return null;
-      };
-
-      // P18 实测优先顺序：sessionStorage -> localStorage
-      try {
-        const sHit = scanStorage(window.sessionStorage, 'sessionStorage');
-        if (sHit) return sHit;
-      } catch {
-        // about:blank 无 storage
-      }
-      try {
-        const lHit = scanStorage(window.localStorage, 'localStorage');
-        if (lHit) return lHit;
-      } catch {
-        // ignore
-      }
-      return { raw: '', source: 'none' };
-    }, preferredKeys)
-    .catch(() => ({ raw: '', source: 'none' }));
-
   const cookies = typeof page.context === 'function' ? await page.context().cookies().catch(() => []) : [];
   const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
 
-  let token = normalizeTokenValue(storageHit.raw);
-  let tokenSource = storageHit.source;
+  // 通道 1（最高优先）：若已观测到真实业务 XHR 携带鉴权头，直接使用真流量凭证（避免被前端 UI 包装 token 覆盖）
+  let token = '';
+  let tokenSource = 'none';
+  if (passiveSnapshot?.token) {
+    token = normalizeTokenValue(passiveSnapshot.token);
+    tokenSource = `request-header:${passiveSnapshot.tokenHeaderName || 'Authorization'}`;
+  }
+
+  if (!token) {
+    const storageHit = await page
+      .evaluate((keys: string[]) => {
+        const scanStorage = (store: Storage, storeName: string) => {
+          // 1) 精确命中优先键
+          for (const k of keys) {
+            const v = store.getItem(k);
+            if (v && v.trim()) return { raw: v, source: `${storeName}:${k}` };
+          }
+          // 2) 智能后缀/关键字匹配（兼容 <prefix>:token 等命名，排除 refresh_token）
+          for (let i = 0; i < store.length; i++) {
+            const k = store.key(i);
+            if (!k) continue;
+            if (/refresh/i.test(k)) continue;
+            if (/(?:^|[:_.-])(access_?token|auth_?token|token)$/i.test(k)) {
+              const v = store.getItem(k);
+              if (v && v.trim()) return { raw: v, source: `${storeName}:${k}` };
+            }
+          }
+          return null;
+        };
+
+        // P18 实测优先顺序：sessionStorage -> localStorage
+        try {
+          const sHit = scanStorage(window.sessionStorage, 'sessionStorage');
+          if (sHit) return sHit;
+        } catch {
+          // about:blank 无 storage
+        }
+        try {
+          const lHit = scanStorage(window.localStorage, 'localStorage');
+          if (lHit) return lHit;
+        } catch {
+          // ignore
+        }
+        return { raw: '', source: 'none' };
+      }, preferredKeys)
+      .catch(() => ({ raw: '', source: 'none' }));
+
+    token = normalizeTokenValue(storageHit.raw);
+    tokenSource = storageHit.source;
+  }
 
   if (!token && cookies.length > 0) {
     const cookieHit =
@@ -310,12 +329,6 @@ export async function extractBrowserAuth(
       token = normalizeTokenValue(cookieHit.value);
       tokenSource = `cookie:${cookieHit.name}`;
     }
-  }
-
-  // 通道 4：补盲仅驻留 Pinia/闭包内存态的 Token（从 page.on('request') 被动嗅探补齐）
-  if (!token && passiveSnapshot?.token) {
-    token = normalizeTokenValue(passiveSnapshot.token);
-    tokenSource = `request-header:${passiveSnapshot.tokenHeaderName || 'Authorization'}`;
   }
 
   const extraCapturedHeaders = { ...(passiveSnapshot?.extraHeaders || {}) };
@@ -369,6 +382,7 @@ export class HybridSession {
   private readonly requestFactory: RequestFactory;
   private readonly config: HybridSessionConfig;
   private readonly sniffer: PassiveHeaderSniffer | null;
+  private readonly ownsSniffer: boolean;
   private context: APIRequestContext | null = null;
   private lastAuth: ExtractedBrowserAuth | null = null;
 
@@ -376,11 +390,16 @@ export class HybridSession {
     this.page = page;
     this.requestFactory = requestFactory;
     this.config = config;
-    if (config.enablePassiveSniffer !== false) {
+    if (config.sniffer) {
+      this.sniffer = config.sniffer;
+      this.ownsSniffer = false;
+    } else if (config.enablePassiveSniffer !== false) {
       this.sniffer = new PassiveHeaderSniffer(page, config);
       this.sniffer.start();
+      this.ownsSniffer = true;
     } else {
       this.sniffer = null;
+      this.ownsSniffer = false;
     }
   }
 
@@ -505,7 +524,9 @@ export class HybridSession {
   }
 
   async dispose(): Promise<void> {
-    this.sniffer?.stop();
+    if (this.ownsSniffer) {
+      this.sniffer?.stop();
+    }
     if (this.context) {
       await this.context.dispose().catch(() => {});
       this.context = null;

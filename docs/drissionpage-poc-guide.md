@@ -64,7 +64,7 @@ poc-framework/
 │   ├── auth.setup.ts             # 全局双通道免登录态生成（.auth/app-auth.json）
 │   └── poc-verify.spec.ts        # 6 项现场验收 Checklist 验证套件
 └── test/
-    └── selftest.ts               # 零浏览器/零网络离线单元测试 + 35B 护栏与脱敏扫描（15/15 PASS）
+    └── selftest.ts               # 零浏览器/零网络离线单元测试 + 35B 护栏与脱敏扫描（17/17 PASS）
 ```
 
 ---

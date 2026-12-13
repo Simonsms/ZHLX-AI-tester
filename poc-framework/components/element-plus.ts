@@ -29,6 +29,8 @@ export interface SelectOptionParams {
   timeout?: number;
   /** 是否在点击选项后断言弹层收起（默认 true） */
   verifyClosed?: boolean;
+  /** 选中后轮询等待弹层收起的最长时间（默认 2000ms，覆盖 Element Plus 300ms 退场动画） */
+  closeTimeoutMs?: number;
   /** 为 true 时仅允许命中标准 .el-form-item，禁止降级回退链（默认 false） */
   strictFormItem?: boolean;
 }
@@ -75,8 +77,9 @@ const VISIBLE_POPPER_OPTION_SELECTOR = [
   '.el-select-dropdown__item:not(.is-disabled):visible',
 ].join(', ');
 
+// 仅匹配仍处于真实展开态（未标 aria-hidden="true"）的弹层选项，避免被 300ms 退场动画或微前端 DOM 残留误判
 const OPEN_POPPER_CHECK_SELECTOR =
-  '.el-popper[aria-hidden="false"] .el-select-dropdown__item:visible, .el-select-dropdown:visible .el-select-dropdown__item:visible';
+  '.el-popper[aria-hidden="false"] .el-select-dropdown__item:visible';
 
 /**
  * 判断 scope 是否为 Page 或 Frame（注意：Playwright 的 Frame 同样具备 .page() 方法且返回主文档 Page，
@@ -338,8 +341,78 @@ export class ElementPlusAdapter {
   }
 
   /**
+   * 轮询等待目标下拉弹层完成收起（解决 Element Plus 300ms el-zoom-in-top 退场动画与 DOM 残留导致的竞态误报）：
+   *   1) 常规路径：被点 option 不可见（或 opacity=0 / 脱离文档）且无 aria-hidden="false" 的活跃弹层项，立即返回 true；
+   *   2) 微前端残留路径：超过 350ms 退场窗口后，若目标 option 所属 .el-popper 已置 aria-hidden="true" 且无活跃展开弹层，
+   *      判定为“已收起（仅 DOM 残留）”，返回 true；
+   *   3) 若在 closeTimeoutMs 内弹层始终保持展开态，如实返回 false（绝不假绿）。
+   */
+  private async waitPopperClosed(
+    host: Page | Frame,
+    clickedOption: Locator,
+    closeTimeoutMs: number,
+  ): Promise<boolean> {
+    const started = Date.now();
+    const deadline = started + Math.max(400, closeTimeoutMs);
+
+    while (Date.now() <= deadline) {
+      const activeOpen = await host
+        .locator(OPEN_POPPER_CHECK_SELECTOR)
+        .first()
+        .isVisible()
+        .catch(() => false);
+
+      const optionVisible = await clickedOption.isVisible().catch(() => false);
+      if (!activeOpen && !optionVisible) {
+        return true;
+      }
+
+      if (!activeOpen && typeof clickedOption.evaluate === 'function') {
+        const domState = await clickedOption
+          .evaluate(
+            (el: Element) => {
+              if (!el || !el.isConnected) return { hidden: true, ariaHiddenResidue: true };
+              const style = window.getComputedStyle(el);
+              const popper = el.closest('.el-popper');
+              const popperStyle = popper ? window.getComputedStyle(popper) : null;
+              const hidden =
+                style.display === 'none' ||
+                style.visibility === 'hidden' ||
+                Number(style.opacity) === 0 ||
+                popperStyle?.display === 'none' ||
+                popperStyle?.visibility === 'hidden' ||
+                (popperStyle ? Number(popperStyle.opacity) === 0 : false);
+              const ariaHiddenResidue = popper?.getAttribute('aria-hidden') === 'true';
+              return { hidden, ariaHiddenResidue };
+            },
+            undefined,
+            { timeout: 250 },
+          )
+          .catch(() => null);
+
+        if (domState?.hidden) {
+          return true;
+        }
+        // 已完整度过 Element Plus 300ms 退场过渡期且 .el-popper 明确标 aria-hidden="true"，判定为已收起
+        if (domState?.ariaHiddenResidue && Date.now() - started >= 350) {
+          return true;
+        }
+        // 若 evaluate 因元素恰好在过渡结束瞬间消失而超时，立即复核可见性避免白等
+        if (!domState && !(await clickedOption.isVisible().catch(() => false))) {
+          return true;
+        }
+      }
+
+      if (Date.now() >= deadline) break;
+      await this.page.waitForTimeout?.(100);
+    }
+
+    return false;
+  }
+
+  /**
    * 选择 Element Plus 下拉框选项（兼容表单页/列表页无 .el-form-item、只读 el-select 与双 Frame Teleport 弹层；
-   * 强制排除 .el-pagination 分页器与跨字段误匹配）。
+   * 强制排除 .el-pagination 分页器与跨字段误匹配，并轮询等待 300ms 退场动画收起）。
    * 若不传 optionText，则选中第一个可见非禁用选项。
    */
   async selectOption(
@@ -348,7 +421,7 @@ export class ElementPlusAdapter {
     optionText = '',
     options: SelectOptionParams = {},
   ): Promise<SelectOptionResult> {
-    const { timeout = 10_000, verifyClosed = true, strictFormItem = false } = options;
+    const { timeout = 10_000, verifyClosed = true, closeTimeoutMs = 2_000, strictFormItem = false } = options;
 
     // P1 / P16：展开任何 Element Plus 下拉前先清理引导遮罩，防止清理触发外部点击导致下拉瞬间收起
     await dismissDriverGuide(this.page).catch(() => {});
@@ -368,16 +441,7 @@ export class ElementPlusAdapter {
     const pickedText = (await option.innerText().catch(() => '')).trim();
     await this.driver.safeClick(option, { timeout, centerScroll: false });
 
-    let popperClosed = true;
-    if (verifyClosed) {
-      await this.page.waitForTimeout?.(200);
-      const stillOpen = await host
-        .locator(OPEN_POPPER_CHECK_SELECTOR)
-        .first()
-        .isVisible()
-        .catch(() => false);
-      popperClosed = !stillOpen;
-    }
+    const popperClosed = verifyClosed ? await this.waitPopperClosed(host, option, closeTimeoutMs) : true;
 
     const fallbackWarning = Boolean(String(labelText || '').trim()) && matchedBy !== 'form-item';
     return { pickedText, popperClosed, matchedBy, fallbackWarning, popperScope, popperDiagnostics };

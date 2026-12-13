@@ -22,7 +22,12 @@ import {
   extractApiStepsFromHar,
 } from '../core/seed-ledger.ts';
 import { VisualFallbackAdapter } from '../core/visual-fallback.ts';
-import { resolveCdpTargetPage, ensureLocalNoProxy } from '../core/cdp-helper.ts';
+import {
+  resolveCdpTargetPage,
+  ensureLocalNoProxy,
+  ensureNoProxyHosts,
+  extractNoProxyHost,
+} from '../core/cdp-helper.ts';
 import {
   ElementPlusAdapter,
   buildSelectCandidates,
@@ -303,12 +308,22 @@ await runTest('CDP Helper: 精准路由标签页匹配 + ensureLocalNoProxy 防�
   assert.equal(hit2.page, other);
   assert.equal(hit2.matchedBy, 'first-http-page');
 
-  const envStub: Record<string, string | undefined> = { NO_PROXY: '.corp.local' };
+  const envStub: Record<string, string | undefined> = {
+    NO_PROXY: '.corp.local',
+    APP_NO_PROXY_DOMAINS: '.intranet.example,100.64.0.10',
+  };
   assert.equal(ensureLocalNoProxy('http://127.0.0.1:9222', envStub), true);
   assert.ok(envStub.NO_PROXY?.includes('127.0.0.1'));
   assert.ok(envStub.NO_PROXY?.includes('localhost'));
   assert.ok(envStub.NO_PROXY?.includes('.corp.local'));
   assert.equal(ensureLocalNoProxy('http://remote.example:9222', envStub), false);
+
+  assert.equal(extractNoProxyHost('https://portal.demo.local:8443/app'), 'portal.demo.local');
+  const ensured = ensureNoProxyHosts(['https://portal.demo.local:8443/app', 'http://127.0.0.1:9222'], envStub);
+  assert.ok(ensured.includes('portal.demo.local'));
+  assert.ok(ensured.includes('.intranet.example'));
+  assert.ok(ensured.includes('100.64.0.10'));
+  assert.ok(envStub.no_proxy?.includes('portal.demo.local'));
 });
 
 await runTest('ElementPlusAdapter (缺陷 1 回归): 子 Frame（含 .page() 方法）严禁跨 frame 跳主文档 + 同 frame Teleport 命中', async () => {
@@ -649,28 +664,51 @@ await runTest('HybridSession (阶段 1.5 四通道嗅探): page.on(request) 补�
     headers: () => ({ authorization: 'Bearer wrong-static-token' }),
   });
 
-  // 业务 XHR 携带仅驻留内存的 Bearer Token 与 X-Tenant-Id
+  // OAuth2 登录换票阶段的 Basic 凭据必须忽略，严禁覆盖真实用户 Bearer Token
+  (requestHandler as any)({
+    url: () => 'http://example.local/api/auth/oauth2/token',
+    resourceType: () => 'xhr',
+    headers: () => ({ authorization: 'Basic Y2xpZW50OnNlY3JldA==' }),
+  });
+  assert.equal(Boolean((await session.refreshAuth()).token), false);
+
+  // 业务 XHR 携带仅驻留内存的 Bearer Token 与 tenant-id / x-org-id
   (requestHandler as any)({
     url: () => 'http://example.local/api/demo/list',
     resourceType: () => 'xhr',
     headers: () => ({
       authorization: 'Bearer mem-pinia-token-888',
-      'x-tenant-id': 'tenant-demo-01',
+      'tenant-id': 'tenant-demo-01',
       'x-org-id': 'org-09',
     }),
   });
+
+  // 即使 sessionStorage 同时存在非 API 的前端 UI token，真流量捕获到的 authorization 必须优先胜出
+  const dualSourcePage: any = {
+    ...memoryOnlyPage,
+    evaluate: async () => ({ raw: '"ui-non-api-wrapper-token"', source: 'sessionStorage:ui:token' }),
+  };
+  const preSniffer = new PassiveHeaderSniffer(dualSourcePage);
+  preSniffer.ingestHeaders(
+    { authorization: 'Bearer real-gateway-uuid-777', 'tenant-id': '1' },
+    'http://example.local/api/user/info',
+  );
+  const preAuth = await extractBrowserAuth(dualSourcePage, {}, preSniffer.snapshot());
+  assert.equal(preAuth.token, 'real-gateway-uuid-777');
+  assert.equal(preAuth.tokenSource, 'request-header:authorization');
+  assert.equal(preAuth.extraCapturedHeaders['tenant-id'], '1');
 
   const auth = await session.refreshAuth();
   assert.equal(auth.token, 'mem-pinia-token-888');
   assert.equal(auth.tokenSource, 'request-header:authorization');
   assert.equal(capturedHeaders.Authorization, 'Bearer mem-pinia-token-888');
-  assert.equal(capturedHeaders['x-tenant-id'], 'tenant-demo-01');
+  assert.equal(capturedHeaders['tenant-id'], 'tenant-demo-01');
   assert.equal(capturedHeaders['x-org-id'], 'org-09');
 
   const summary = session.getAuthSummary();
   assert.equal(summary.hasToken, true);
   assert.equal(summary.passiveCaptureCount, 1);
-  assert.ok(summary.capturedHeaderNames.includes('x-tenant-id'));
+  assert.ok(summary.capturedHeaderNames.includes('tenant-id'));
   assert.equal(summary.tokenFingerprint.includes('mem-pinia-token'), false);
 
   const sniffer = new PassiveHeaderSniffer(memoryOnlyPage);
@@ -679,6 +717,123 @@ await runTest('HybridSession (阶段 1.5 四通道嗅探): page.on(request) 补�
 
   await session.dispose();
   assert.equal(offCalled, true, 'dispose() 必须解绑 page.off(request) 防止监听泄漏');
+});
+
+await runTest('ElementPlusAdapter (缺陷 6 回归): 300ms 退场动画轮询收起 + 真卡死仍返回 false 绝不假绿', async () => {
+  // 1) 模拟 3 次轮询（~300ms 过渡动画）后才收起的弹层
+  let ticks = 0;
+  let clicked = false;
+  const animPage: any = {
+    url: () => 'http://example.local/app/create',
+    mainFrame: () => ({}),
+    evaluate: async () => 0,
+    waitForTimeout: async () => {
+      ticks += 1;
+    },
+    locator: (sel: string) => {
+      if (sel.includes('form-item')) {
+        return {
+          first: () => ({
+            isVisible: async () => true,
+            waitFor: async () => {},
+            isDisabled: async () => false,
+            evaluate: async () => {},
+            click: async () => {},
+          }),
+        };
+      }
+      if (sel.includes('el-select-dropdown__item')) {
+        const isOpen = () => !clicked || ticks < 3;
+        return {
+          filter: () => ({
+            first: () => ({
+              isVisible: async () => isOpen(),
+              waitFor: async () => {},
+              isDisabled: async () => false,
+              evaluate: async () => ({ hidden: !isOpen(), ariaHiddenResidue: false }),
+              innerText: async () => '延迟动画选项',
+              click: async () => {
+                clicked = true;
+              },
+            }),
+          }),
+          first: () => ({ isVisible: async () => isOpen() }),
+        };
+      }
+      return { first: () => ({ isVisible: async () => false }) };
+    },
+  };
+  const epAnim = new ElementPlusAdapter(animPage);
+  const resAnim = await epAnim.selectOption(animPage, '所属组织', '延迟动画选项', { closeTimeoutMs: 1_000 });
+  assert.equal(resAnim.pickedText, '延迟动画选项');
+  assert.equal(resAnim.popperClosed, true, '300ms 动画结束后应通过轮询判定收起');
+  assert.ok(ticks >= 3);
+
+  // 2) 模拟真卡死不收起的弹层（始终 aria-hidden="false" 且可见），必须诚实返回 popperClosed=false
+  const stuckPage: any = {
+    ...animPage,
+    waitForTimeout: async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    },
+    locator: (sel: string) => {
+      if (sel.includes('form-item')) {
+        return {
+          first: () => ({
+            isVisible: async () => true,
+            waitFor: async () => {},
+            isDisabled: async () => false,
+            evaluate: async () => {},
+            click: async () => {},
+          }),
+        };
+      }
+      if (sel.includes('el-select-dropdown__item')) {
+        return {
+          filter: () => ({
+            first: () => ({
+              isVisible: async () => true,
+              waitFor: async () => {},
+              isDisabled: async () => false,
+              evaluate: async () => ({ hidden: false, ariaHiddenResidue: false }),
+              innerText: async () => '卡死选项',
+              click: async () => {},
+            }),
+          }),
+          first: () => ({ isVisible: async () => true }),
+        };
+      }
+      return { first: () => ({ isVisible: async () => false }) };
+    },
+  };
+  const epStuck = new ElementPlusAdapter(stuckPage);
+  const resStuck = await epStuck.selectOption(stuckPage, '所属组织', '卡死选项', { closeTimeoutMs: 420 });
+  assert.equal(resStuck.popperClosed, false, '真卡死未收起时严禁假绿');
+});
+
+await runTest('BaseMicroPage (缺陷 5 回归): 子应用延迟挂载期间 probeSelect 持续轮询直至识别 input-not-select', async () => {
+  let mountTicks = 0;
+  const delayedInputPage: any = {
+    url: () => 'http://example.local/app/list',
+    mainFrame: () => ({}),
+    frames: () => [],
+    evaluate: async () => 0,
+    waitForTimeout: async () => {
+      mountTicks += 1;
+    },
+    locator: (sel: string) => {
+      const isInputProbe = sel.includes(' | ') && sel.includes('el-input');
+      return {
+        first: () => ({
+          isVisible: async () => isInputProbe && mountTicks >= 3,
+        }),
+      };
+    },
+  };
+  const bmp = new BaseMicroPage(delayedInputPage);
+  const probe = await bmp.probeSelect(delayedInputPage, '仓库编号', { timeoutMs: 2_000, intervalMs: 10 });
+  assert.equal(probe.found, false);
+  assert.equal(probe.detectedKind, 'input-not-select');
+  assert.equal(mountTicks, 3, '命中 input-not-select 后应立即提前返回，不空耗剩余超时');
 });
 
 await runTest('SeedLedger (阶段 1.5 造数与清理): AUTO_ 护栏 + LIFO 逆序回滚 + cURL/HAR 脱敏解析', async () => {
@@ -879,6 +1034,10 @@ await runTest('WorkBuddy 专家与 5 小颗粒 Skill (阶段 1.5): 目录完整�
     assert.ok(lines <= item.maxLines, `${item.rel} 行数 ${lines} 超出 35B 护栏上限 ${item.maxLines}`);
     assert.equal(forbiddenRe.test(content), false, `WorkBuddy 文件命中未脱敏标识: ${item.rel}`);
   }
+  const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
+  assert.match(gitignore, /^node_modules$/m, '.gitignore 须使用无尾斜杠的 node_modules 以同时忽略 Linux 软链与目录');
+  assert.match(gitignore, /^\.auth\/$/m, '.gitignore 须屏蔽 .auth/ 敏感目录');
+  assert.match(gitignore, /^midscene_run\/$/m, '.gitignore 须屏蔽 midscene_run/');
 });
 
 await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描', () => {

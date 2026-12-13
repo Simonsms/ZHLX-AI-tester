@@ -182,14 +182,15 @@ export class BaseMicroPage {
   }
 
   /**
-   * 跨主文档与存活子 Frame 预检目标标签是否绑定非分页器 .el-select（用于前置诊断，不触发点击）
+   * 跨主文档与存活子 Frame 预检目标标签是否绑定非分页器 .el-select（用于前置诊断，不触发点击）。
+   * 默认超时 10s 覆盖微前端冷挂载耗时（~5s），一旦命中 select 或 input-not-select 立即提前返回，不拖慢快页面。
    */
   async probeSelect(
     scope: Locator | Frame | Page,
     labelText: string,
     opts: { timeoutMs?: number; intervalMs?: number; strictFormItem?: boolean } = {},
   ): Promise<SelectProbeResult & { scope: Locator | Frame }> {
-    const timeoutMs = opts.timeoutMs ?? 2_500;
+    const timeoutMs = opts.timeoutMs ?? 10_000;
     const intervalMs = opts.intervalMs ?? 250;
     const deadline = Date.now() + timeoutMs;
     const probeOpts = { strictFormItem: opts.strictFormItem };
