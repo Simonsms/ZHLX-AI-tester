@@ -5,6 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MicroAppDriver } from '../core/micro-app-driver.ts';
@@ -1181,7 +1182,7 @@ await runTest('TimingPanelReporter: 6 阶段归类 + 父子步骤不重复计费
   assert.ok(extracted.slowSteps.some((s) => s.title.includes('page.goto') && s.severity === 'high'));
 
   // 端到端模拟连续 2 次运行，验证 perf-timing.json / timing-history.json / timing-report/index.html 与提速对比
-  const tmpRoot = fs.mkdtempSync(path.join(POC_ROOT, 'test-results-timing-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'poc-timing-'));
   try {
     const runOnce = (gotoMs: number, waitMs: number, totalMs: number, errMsg?: string) => {
       const rep = new TimingPanelReporter({
