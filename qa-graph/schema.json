@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ZHLX-AI-tester Hybrid QA-RAG UI-API Dependency Graph",
+  "type": "object",
+  "required": ["version", "updatedAt", "nodes", "edges"],
+  "properties": {
+    "version": { "type": "string" },
+    "updatedAt": { "type": "string" },
+    "description": { "type": "string" },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "name", "summary"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["MicroPage", "BusinessAPI", "DataEntity", "AuthRole", "PitfallRule"]
+          },
+          "name": { "type": "string" },
+          "module": { "type": "string" },
+          "summary": { "type": "string" },
+          "sourceFile": { "type": "string" },
+          "metadata": { "type": "object" }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["from", "to", "relation"],
+        "properties": {
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "relation": { "type": "string" },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -19,7 +19,9 @@ auth.json
 *opencode.json
 
 # Test artifacts, reports & screenshots (may contain internal watermarks)
+.mcp-runtime/
 playwright-report/
+timing-report/
 test-results/
 midscene_run/
 .midscene/

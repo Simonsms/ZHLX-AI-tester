@@ -1,5 +1,5 @@
 {
-  "_comment": "WorkBuddy offline Playwright MCP template. Replace <ABS_PATH_TO_NODE> and <ABS_PATH_TO_TOOLS> with absolute paths on your machine. Do NOT use npx in air-gapped networks. For CDP zero-login mode, replace --executable-path / --headless / --isolated with --cdp-endpoint http://127.0.0.1:9222.",
+  "_comment": "WorkBuddy offline MCP templates (Phase 1 Playwright + Phase 2 Business-Level Test MCP). Replace <ABS_PATH_TO_NODE>, <ABS_PATH_TO_TOOLS>, and <ABS_PATH_TO_REPO> with absolute paths. Do NOT use npx in air-gapped networks. For shared intranet Streamable HTTP mode, run `bash mcp-server/start-mcp.sh http` and connect to http://<host>:8787/mcp.",
   "mcpServers": {
     "playwright": {
       "command": "<ABS_PATH_TO_NODE>",
@@ -13,6 +13,21 @@
         "--viewport-size",
         "1920x1080"
       ]
+    },
+    "zhlx-test-mcp": {
+      "command": "<ABS_PATH_TO_NODE>",
+      "args": [
+        "<ABS_PATH_TO_REPO>/mcp-server/src/cli.ts",
+        "--transport",
+        "stdio",
+        "--workspace",
+        "<ABS_PATH_TO_REPO>"
+      ],
+      "env": {
+        "APP_BASE_URL": "http://<internal-host>",
+        "MCP_ALLOWED_HOSTS": "127.0.0.1,localhost,<internal-host>",
+        "NO_PROXY": "127.0.0.1,localhost,<internal-host>"
+      }
     }
   }
 }

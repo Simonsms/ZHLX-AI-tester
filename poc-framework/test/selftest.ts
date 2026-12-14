@@ -36,6 +36,14 @@ import {
   relativeRoot,
 } from '../components/element-plus.ts';
 import { BaseMicroPage } from '../pages/base-micro-page.ts';
+import {
+  TimingPanelReporter,
+  classifyStepPhase,
+  extractStepTimings,
+  buildTimingReport,
+  formatConsoleTimingSummary,
+  renderTimingPanelHtml,
+} from '../core/timing-reporter.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const POC_ROOT = path.resolve(HERE, '..');
@@ -1127,11 +1135,142 @@ await runTest('HybridSession (缺陷 7 回归): 初始过早快照后捕获到�
   await session.dispose();
 });
 
+await runTest('TimingPanelReporter: 6 阶段归类 + 父子步骤不重复计费 + HTML/JSON/历史对比三端落盘 + XSS 转义', () => {
+  assert.equal(classifyStepPhase('Before Hooks', 'hook'), 'auth_setup');
+  assert.equal(classifyStepPhase('page.goto(/app/demo/list)', 'pw:api'), 'navigation');
+  assert.equal(classifyStepPhase('page.waitForResponse(/api/demo/page)', 'pw:api'), 'api_wait');
+  assert.equal(classifyStepPhase('locator.fill(名称)', 'pw:api'), 'interaction');
+  assert.equal(classifyStepPhase('expect.toBeVisible', 'expect'), 'assertion');
+  assert.equal(classifyStepPhase('After Hooks', 'hook'), 'teardown_io');
+
+  // 父步骤 4000ms 内含子步骤 3200ms + 500ms，合计阶段耗时不得重复计算超出 4000ms
+  const extracted = extractStepTimings(
+    [
+      {
+        title: '阶段：打开列表页',
+        category: 'test.step',
+        duration: 4_000,
+        steps: [
+          {
+            title: 'page.goto(/app/demo/list)',
+            category: 'pw:api',
+            duration: 3_200,
+            location: { file: path.join(POC_ROOT, 'tests/demo.spec.ts'), line: 28 },
+          },
+          {
+            title: 'page.waitForResponse(/api/demo/page)',
+            category: 'pw:api',
+            duration: 500,
+            location: { file: path.join(POC_ROOT, 'tests/demo.spec.ts'), line: 34 },
+          },
+        ],
+      },
+    ],
+    {
+      baseDir: POC_ROOT,
+      testStartMs: 1_000,
+      testTitle: '列表查询耗时校验',
+      testFile: 'tests/demo.spec.ts',
+      slowStepThresholdMs: 400,
+    },
+  );
+  const sumPhase = Object.values(extracted.phaseMs).reduce((a, b) => a + b, 0);
+  assert.equal(sumPhase, 4_000, '父子步骤去重自耗时总和必须等于父步骤总耗时，绝不可重复计费');
+  assert.equal(extracted.phaseMs.navigation, 3_500);
+  assert.equal(extracted.phaseMs.api_wait, 500);
+  assert.ok(extracted.slowSteps.some((s) => s.title.includes('page.goto') && s.severity === 'high'));
+
+  // 端到端模拟连续 2 次运行，验证 perf-timing.json / timing-history.json / timing-report/index.html 与提速对比
+  const tmpRoot = fs.mkdtempSync(path.join(POC_ROOT, 'test-results-timing-'));
+  try {
+    const runOnce = (gotoMs: number, waitMs: number, totalMs: number, errMsg?: string) => {
+      const rep = new TimingPanelReporter({
+        baseDir: tmpRoot,
+        printConsoleSummary: false,
+        slowStepThresholdMs: 500,
+      });
+      rep.onBegin({ rootDir: path.join(tmpRoot, 'tests'), workers: 2 });
+      rep.onTestEnd(
+        {
+          id: 't1',
+          title: '草稿保存 <script>alert(1)</script> 校验',
+          location: { file: path.join(tmpRoot, 'tests/draft.spec.ts'), line: 12 },
+          annotations: [{ type: 'LIST_RESULT', description: 'rows=10 status=200' }],
+        },
+        {
+          status: errMsg ? 'failed' : 'passed',
+          duration: totalMs,
+          workerIndex: 0,
+          error: errMsg ? { message: errMsg } : undefined,
+          steps: [
+            {
+              title: 'Before Hooks',
+              category: 'hook',
+              duration: 1_200,
+              steps: [{ title: 'fixture: appPage (CDP 接管)', category: 'fixture', duration: 1_100 }],
+            },
+            {
+              title: 'page.goto(/app/demo/create)',
+              category: 'pw:api',
+              duration: gotoMs,
+              location: { file: path.join(tmpRoot, 'tests/draft.spec.ts'), line: 22 },
+            },
+            {
+              title: 'page.waitForTimeout(2000)',
+              category: 'pw:api',
+              duration: waitMs,
+              location: { file: path.join(tmpRoot, 'tests/draft.spec.ts'), line: 35 },
+            },
+          ],
+        },
+      );
+      rep.onEnd({ status: errMsg ? 'failed' : 'passed', duration: totalMs });
+    };
+
+    runOnce(5_500, 2_000, 12_000);
+    runOnce(2_200, 600, 6_000);
+
+    const jsonFile = path.join(tmpRoot, 'test-results/perf-timing.json');
+    const histFile = path.join(tmpRoot, 'test-results/timing-history.json');
+    const htmlFile = path.join(tmpRoot, 'timing-report/index.html');
+    assert.equal(fs.existsSync(jsonFile), true);
+    assert.equal(fs.existsSync(histFile), true);
+    assert.equal(fs.existsSync(htmlFile), true);
+
+    const parsed = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+    const hist = JSON.parse(fs.readFileSync(histFile, 'utf8'));
+    const html = fs.readFileSync(htmlFile, 'utf8');
+
+    assert.equal(hist.length, 2);
+    assert.equal(parsed.deltaVsPrevious.trend, 'faster');
+    assert.equal(parsed.deltaVsPrevious.deltaMs, -6_000);
+    assert.equal(parsed.deltaVsPrevious.deltaPct, -50);
+    assert.ok(parsed.quickSignals.some((s: string) => s.includes('waitForTimeout')));
+    assert.equal(html.includes('<script>alert(1)</script>'), false, 'HTML 面板必须对用例标题做 XSS 转义');
+    assert.ok(html.includes('UI 自动化性能用时面板'));
+    assert.ok(html.includes('复制 WorkBuddy 诊断摘要'));
+
+    const consoleSummary = formatConsoleTimingSummary(parsed, { htmlPath: htmlFile, jsonPath: jsonFile });
+    assert.ok(consoleSummary.includes('[PoC 用时面板摘要]'));
+    assert.ok(consoleSummary.includes('较上次 -6.00s (-50%)'), `终端提速差值格式异常: ${consoleSummary}`);
+    assert.ok(consoleSummary.includes('/web-e2e-perf-diagnose'));
+
+    // 直接调用纯函数 buildTimingReport / renderTimingPanelHtml
+    const manualReport = buildTimingReport({ cases: parsed.cases, totalDurationMs: 6_000, status: 'passed', workers: 2 });
+    const manualHtml = renderTimingPanelHtml(manualReport, hist);
+    assert.ok(manualHtml.includes('6 阶段耗时占比'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描（对齐 .gitignore 跳过运行期产物）', () => {
   const SKIP_DIRS = new Set([
     '.git',
+    '.mcp-runtime',
     'node_modules',
     'playwright-report',
+    'timing-report',
     'test-results',
     '.auth',
     'reports',

@@ -1,0 +1,126 @@
+{
+  "version": "1.0.0",
+  "updatedAt": "2026-12-13",
+  "description": "脱敏示范 UI-API 业务依赖图谱（5 类节点：MicroPage / BusinessAPI / DataEntity / AuthRole / PitfallRule），供阶段 2 search_qa_knowledge 做 1~2 跳确定性依赖召回与框架自省复用。",
+  "nodes": [
+    {
+      "id": "page:base-micro-page",
+      "kind": "MicroPage",
+      "name": "BaseMicroPage（微前端通用基类）",
+      "module": "core",
+      "summary": "封装 open(route, { readyButtonRe })、resolveScope()、searchList()、fillField()、selectField()、saveDraft() 与高危按钮拦截；所有业务 PO 必须继承复用，禁止裸写 page.click。",
+      "sourceFile": "poc-framework/pages/base-micro-page.ts",
+      "metadata": {
+        "methods": ["open", "resolveScope", "waitForReadyScope", "searchList", "fillField", "selectField", "probeSelect", "saveDraft", "clickButton"]
+      }
+    },
+    {
+      "id": "page:demo-entity",
+      "kind": "MicroPage",
+      "name": "DemoEntityPage（示范台账列表与草稿页 PO）",
+      "module": "demo-resource",
+      "summary": "继承 BaseMicroPage，示范列表检索、只读下拉筛选以及 seedViaApiAndVerifyInList（HybridSession API 造数 + 列表直达校验 + SeedLedger 逆序清理）。",
+      "sourceFile": "poc-framework/pages/demo-entity.page.ts",
+      "metadata": {
+        "route": "/app/demo/resource/list",
+        "methods": ["openList", "searchByKeyword", "seedViaApiAndVerifyInList"]
+      }
+    },
+    {
+      "id": "api:demo-resource-page",
+      "kind": "BusinessAPI",
+      "name": "GET /api/demo/resource/page（示范台账分页查询）",
+      "module": "demo-resource",
+      "summary": "列表查询与检索刷新接口，须配合 clickAndWaitApi 或 waitForListReady 先挂 waitForResponse 再点击查询，严防 api=0 判 ALL_2xx 假绿。",
+      "sourceFile": "poc-framework/pages/demo-entity.page.ts",
+      "metadata": {
+        "method": "GET",
+        "pathPattern": "/api/.*/page",
+        "requiredHeaders": ["authorization", "tenant-id"]
+      }
+    },
+    {
+      "id": "api:demo-resource-save",
+      "kind": "BusinessAPI",
+      "name": "POST /api/demo/resource/save（示范草稿暂存接口）",
+      "module": "demo-resource",
+      "summary": "用于 HybridSession API Seed 前置造草稿（耗时 ~2s，较 UI 表单提速 40%~50%），写入实体名称强制带 AUTO_WB_ 前缀并在 SeedLedger 登记回滚端点。",
+      "sourceFile": "poc-framework/core/hybrid-api.ts",
+      "metadata": {
+        "method": "POST",
+        "deleteEndpoint": "/api/demo/resource/{id}",
+        "dataPrefix": "AUTO_WB_"
+      }
+    },
+    {
+      "id": "entity:auto-draft-record",
+      "kind": "DataEntity",
+      "name": "AUTO_WB_ 草稿测试实体（SeedLedger 托管）",
+      "module": "demo-resource",
+      "summary": "所有自动化造数实体必须以 AUTO_ 开头；经 SeedLedger.record() 登记并在用例 finally 按 LIFO 逆序调用 HybridSession.safeDeleteAutoRecord 清理，严禁删除真实业务记录。",
+      "sourceFile": "poc-framework/core/seed-ledger.ts",
+      "metadata": {
+        "prefix": "AUTO_WB_",
+        "cleanupOrder": "LIFO",
+        "allowedStatus": ["草稿"]
+      }
+    },
+    {
+      "id": "role:default-creator",
+      "kind": "AuthRole",
+      "name": "默认制单角色（.auth/app-auth.json）",
+      "module": "auth",
+      "summary": "双通道免重登态（sessionStorage + cookie），运行时由 PassiveHeaderSniffer 实时捕获 XHR authorization 与 tenant-id；支持 DEBUG_CDP 秒接管。",
+      "sourceFile": "poc-framework/core/fixtures.ts",
+      "metadata": {
+        "authFile": ".auth/app-auth.json",
+        "channels": ["request-header", "sessionStorage", "localStorage", "cookie"]
+      }
+    },
+    {
+      "id": "role:approver",
+      "kind": "AuthRole",
+      "name": "审核角色（.auth/role-approver.json）",
+      "module": "auth",
+      "summary": "通过 test.use({ authRole: 'approver' }) 或 APP_AUTH_ROLE=approver 切换多角色双通道登录态，用于权限对比与双人流转校验。",
+      "sourceFile": "poc-framework/core/fixtures.ts",
+      "metadata": {
+        "authFile": ".auth/role-approver.json"
+      }
+    },
+    {
+      "id": "pitfall:p18-dual-auth",
+      "kind": "PitfallRule",
+      "name": "P18 双通道免重登与真流量请求头优先",
+      "module": "auth",
+      "summary": "微前端登录态双落 sessionStorage + cookie 且后端网关认真实 XHR authorization + tenant-id；须忽略 OAuth2 Basic 凭据，优先采用 PassiveHeaderSniffer 捕获值。",
+      "sourceFile": "poc-framework/core/hybrid-api.ts"
+    },
+    {
+      "id": "pitfall:p20-element-select",
+      "kind": "PitfallRule",
+      "name": "P20/P21 Element Plus 标签锚定与防分页器假绿",
+      "module": "demo-resource",
+      "summary": "严禁 getByPlaceholder('请输入') 与无边界 following:: 轴；下拉选值统一走 ElementPlusAdapter.selectOption（硬排除 .el-pagination，300ms 退场动画轮询校验 popperClosed）。",
+      "sourceFile": "poc-framework/components/element-plus.ts"
+    },
+    {
+      "id": "pitfall:p13-no-api-guard",
+      "kind": "PitfallRule",
+      "name": "P13 防 NO_API 假绿与微前端子 Frame 延迟挂载",
+      "module": "demo-resource",
+      "summary": "业务接口捕获数为 0 必判 NO_API 而非 ALL_2xx；子 iframe 按钮延迟挂载时使用 BaseMicroPage.waitForReadyScope + open(route, { readyButtonRe }) 联合等待。",
+      "sourceFile": "poc-framework/core/micro-app-driver.ts"
+    }
+  ],
+  "edges": [
+    { "from": "page:demo-entity", "to": "page:base-micro-page", "relation": "EXTENDS", "note": "增量复用基类驱动与防假绿护栏" },
+    { "from": "page:demo-entity", "to": "api:demo-resource-page", "relation": "WAITS_FOR_API", "note": "列表打开与查询强绑定分页接口 2xx" },
+    { "from": "page:demo-entity", "to": "api:demo-resource-save", "relation": "SEEDS_VIA_API", "note": "写操作前置草稿通过 HybridSession API 造数提速" },
+    { "from": "api:demo-resource-save", "to": "entity:auto-draft-record", "relation": "PRODUCES_ENTITY", "note": "产出 AUTO_WB_ 草稿并由 SeedLedger LIFO 回滚" },
+    { "from": "page:demo-entity", "to": "role:default-creator", "relation": "REQUIRES_ROLE", "note": "默认制单权限会话" },
+    { "from": "role:default-creator", "to": "pitfall:p18-dual-auth", "relation": "GOVERNED_BY", "note": "双通道与被动嗅探优先约束" },
+    { "from": "page:demo-entity", "to": "pitfall:p20-element-select", "relation": "GOVERNED_BY", "note": "防占位符重名与分页器误命中" },
+    { "from": "api:demo-resource-page", "to": "pitfall:p13-no-api-guard", "relation": "GOVERNED_BY", "note": "严禁 api=0 判通过" }
+  ]
+}

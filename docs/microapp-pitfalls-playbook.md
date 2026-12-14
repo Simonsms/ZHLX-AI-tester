@@ -1,11 +1,11 @@
 # 企业微前端平台 Web 自动化测试专属排坑手册（Playbook）
 
-> **来源整合**：融合多轮纯内网麒麟 V10 + Chrome + WorkBuddy 真机闭环实战踩坑经验（含只读列表 `6/6` 与写操作新增保存回查 `3/3` 真机实证），提炼为 **22 条可复用工程纪律（P1 ~ P22）**，面向 `micro-app` / `iframe` + Vue 3 + Element Plus 企业后台系统。  
-> **脱敏说明**：本文档不含任何内网真实域名/IP、业务系统代号、明文密码、真实租户名或个人绝对路径，可直接作为团队 WorkBuddy `SKILL.md` 的领域知识底座。
+> **来源整合**：融合多轮纯内网麒麟 V10 + Chrome + WorkBuddy 真机闭环实战踩坑经验（含只读列表 `6/6`、写操作新增保存回查 `3/3` 与 20 条业务套件全链路验收），提炼为 **25 条可复用工程纪律（P1 ~ P25）**，面向 `micro-app` / `iframe` + Vue 3 + Element Plus / `vxe-table` 企业后台系统。  
+> **脱敏说明**：本文档不含任何内网真实域名/IP、业务系统代号、明文密码、真实租户名、具体项目名或个人绝对路径，可直接作为团队 WorkBuddy `SKILL.md` 的领域知识底座。
 
 ---
 
-## 一、22 大实测高频坑位速查表
+## 一、25 大实测高频坑位速查表
 
 | 编号 | 典型现象 | 真实根因 | 标准对策（Prompt / 代码落地） | 对应 Helper API（`reusable-kit`） |
 | :---: | :--- | :--- | :--- | :--- |
@@ -31,11 +31,14 @@
 | **P20** | **【实机捕获】** 列表搜索栏用 `.el-form-item` 嵌套定位不到输入框；旧版离线 `playwright-core` 报 `Locator#or` 兼容问题 | 列表搜索栏实际渲染为 `<span class="search-filter__label">标签</span>` + 同级兄弟 `<input>`，并非标准 `.el-form-item` 嵌套 | `locateInputByLabel` 统一采用 **XPath 1.0 union 单表达式**，同时覆盖标准 `.el-form-item` 嵌套与标签后紧跟兄弟 `<input>` 两种结构（不依赖 `Locator#or`） | `locateInputByLabel()` |
 | **P21** | **【实机捕获】** 点击只读下拉框（如「所属组织」）内层 combobox 超时或点不开 | Element Plus 只读 `el-select` 内层 `<input role="combobox">` 常被 placeholder/wrapper 遮挡 | 点击外层 **`.el-select` 容器**展开下拉，再等待 `.el-select-dropdown__item:visible` 可见后点击目标项 | `selectReadonlyOption()` |
 | **P22** | **【实机捕获】** 保存接口返回 200，但断言「保存成功」toast 时经常扑空 | Element Plus toast 仅存活约 3s，且保存成功后 SPA 立刻跳转 `/edit`，跳转期间极易错过瞬态 DOM | 进页即挂 **`MutationObserver` 将 `.el-message` 持久化记录到 `sessionStorage`**（SPA 内部路由跳转不清空），保存后用「实时 DOM + 记录器」双通道轮询断言 | `installToastRecorder()`<br>`clearRecordedToasts()`<br>`waitForToastMatch()` |
+| **P23** | **【实机捕获】** 登录后列表接口返回 200 但 `total=0`，险些误判测试数据被清空 | 企业多项目平台登录后的默认项目上下文与测试数据所在项目不一致，分页接口按当前 `projectId` 过滤自然返回 0 | 用例在 `beforeEach` 中通过环境变量（如 `APP_PROJECT_NAME`，严禁硬编码具体项目名）核验当前项目上下文并在不匹配时自动切换；空表前先核对当前项目而非盲目造数 | `BaseMicroPage` / 业务 PO 前置上下文守卫 |
+| **P24** | **【实机捕获】** `vxe-table` 行数统计翻倍、点击首行按钮超时，或空状态明明显示「暂无数据」却读不到文案 | `vxe-table` 在左右固定列区（`.vxe-table--fixed-left/right-wrapper`）与主表体渲染多份 `tbody tr` 副本；自定义包装空态也不一定落在 `.vxe-table--empty-block` | 1) 统计数据行严格限定 `.vxe-table--main-wrapper .vxe-table--body tbody tr.vxe-body--row`；<br>2) 点击行内操作按钮优先限定 `.vxe-table--fixed-right-wrapper` 并辅以可见性检查；<br>3) 空态断言遍历多个候选空态类并辅以可见文本正则短轮询 | `BaseMicroPage` / 业务 PO 表格封装 |
+| **P25** | **【实机捕获】** 编辑页回填接口返回 200，但断言报白屏或找不到已回填的字段值 | 1) 微前端子路由在 `GET 200` 返回后仍存在短时渲染延迟，立即断言易遇白屏竞态；<br>2) 回填值渲染在只读/禁用 `<input value>` / `<textarea>` 中，**`HTMLElement.innerText` 天然不包含表单控件的 `value`** | 1) 先等待表单关键标签与控件 `attached`/`visible`；<br>2) 采集表单回填时同时合并可见文本与 `evaluateAll` 读取的所有非隐藏 `input/textarea.value`（及只读选择项文本）后再做冻结业务断言 | `BaseMicroPage` / 业务 PO 表单快照封装 |
 
 ---
 
-## 二、沉淀为 WorkBuddy `SKILL.md` v1.1 的双层映射
+## 二、沉淀为 WorkBuddy `SKILL.md` 的双层映射
 
-上述 **P1 ~ P22** 已同步双层固化至 [workbuddy/skills/enterprise-web-e2e/SKILL.md](../workbuddy/skills/enterprise-web-e2e/SKILL.md)（v1.1 定型版）与 [reusable-kit/src/web-e2e-helper.mjs](../reusable-kit/src/web-e2e-helper.mjs)：
+上述 **P1 ~ P25** 已同步双层固化至 [workbuddy/skills/enterprise-web-e2e/SKILL.md](../workbuddy/skills/enterprise-web-e2e/SKILL.md)、`poc-framework/` 与 [reusable-kit/src/web-e2e-helper.mjs](../reusable-kit/src/web-e2e-helper.mjs)：
 - **规则层（`SKILL.md` 硬约束）**：P1/P16（先清 `driver.js` + `el-tour` 再操作）、P3/P11a/P12/P15/P18/P19（优先 CDP 或 `storageState + sessionStorage` 双通道免重登；自动登录用 env 凭据 + 匿名租户自发现 + 轮询租户下拉 + 正则账号框 + 纯 `<span>` 点【我已阅读】+ 首击重试 + 欢迎 toast 识别）、P4/P18（优先直达路由）、P7/P20/P21（禁 `getByPlaceholder('请输入')`、XPath union 按标签锚定、只读下拉点 `.el-select` 容器）、P9（左侧锚点 + 避底部栏 + 仅操作 `AUTO_` 草稿行）、P10/P13/P14/P17/P22（快照去噪 ≤150 行、主文档响应审计、`waitForResponse` 防竞态、`api=0` 禁判 `ALL_2xx`、禁止 `expect(true).toBe(true)`、3s toast 双通道捕获）。
 - **代码层（`reusable-kit/src/web-e2e-helper.mjs` 确定性封装）**：所有沉淀的 `.spec.mjs` / `.spec.ts` 脚本直接 `import` 对应 Helper，避免每条脚本重复踩同一个微前端坑。

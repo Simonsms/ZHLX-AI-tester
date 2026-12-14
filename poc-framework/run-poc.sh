@@ -117,3 +117,5 @@ fi
 echo "[RUN] Node=$NODE_BIN | Mode=$MODE | Repeat=$REPEAT"
 "$NODE_BIN" "$PW_CLI" test --config="$POC_DIR/playwright.config.ts" --repeat-each="$REPEAT" "${EXTRA_ARGS[@]}"
 echo "[DONE] HTML 报告位置：$POC_DIR/playwright-report/index.html"
+echo "[DONE] 用时面板位置：$POC_DIR/timing-report/index.html"
+echo "[DONE] 耗时诊断数据：$POC_DIR/test-results/perf-timing.json"

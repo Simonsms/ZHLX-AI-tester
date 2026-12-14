@@ -22,6 +22,7 @@
 
 ## 三、MCP 与浏览器协同规范
 
-- **显式点名调用 MCP**：若自定义 MCP 在 `+` 面板未列出，提示用户或在步骤中显式指定 `playwright`（或阶段 2 业务级测试 MCP）名称调用。
+- **显式点名调用 MCP**：若自定义 MCP 在 `+` 面板未列出，提示用户或在步骤中显式指定 `zhlx-test-mcp`（阶段 2 业务级测试 MCP）或 `playwright` 名称调用。
+- **阶段 2 业务级 MCP 优先路由（7 工具）**：优先调 `check_env_auth_status` 核验登录态、`search_qa_knowledge` 按需召回图谱与排坑（≤80 行）、`start_test_job` + `get_test_job_result(wait_seconds=20)` 服务端长轮询（严禁高频短轮询）、`cancel_test_job` 终止任务、`triage_test_failure` 离线双层归因（默认只读 `apply_patch=false`）、`diagnose_test_perf` 只读性能体检。
 - **登录态优先级**：本地探索/热调试首选 `DEBUG_CDP=http://127.0.0.1:9222` 秒接管已登录 Chrome（自动加 `NO_PROXY=127.0.0.1,localhost`）；批量回归首选 `.auth/app-auth.json` 双通道免重登（`sessionStorage + cookie`）。
 - **视觉兜底边界**：90%~97% 步骤走 Playwright 确定性定位；仅当遇到 Canvas / 无语义纯图标 / 封闭 Shadow DOM 时，标注 `driver=midscene-visual` 并交由只读视觉插件（禁用 `aiAct` / `aiInput` / `aiAssert`）。

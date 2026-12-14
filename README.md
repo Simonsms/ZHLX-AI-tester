@@ -27,7 +27,13 @@ ZHLX-AI-tester/
 ├── docs/
 │   ├── architecture.md                              # 5 层技术栈与 ADR-01 ~ ADR-09 架构决策
 │   ├── microapp-pitfalls-playbook.md                # 企业微前端 22 大实测排坑手册（P1~P22）
-│   └── drissionpage-poc-guide.md                    # PoC 选型调研、架构融合与 6 项现场验收指南
+│   ├── drissionpage-poc-guide.md                    # PoC 选型调研、架构融合与 6 项现场验收指南
+│   └── phase2-mcp-guide.md                          # [阶段 2] 零依赖业务级测试 MCP Server 与 Hybrid QA-RAG 指南
+├── mcp-server/                                      # [阶段 2] 零外部依赖原生 TS 业务级测试 MCP Server（7 工具 + 双协议 + 5 面板极薄 Web 壳）
+│   ├── src/                                         # mcp-protocol / guardrails / job-manager / auth-inspector / triage-engine / qa-rag / perf-diagnoser / web-shell
+│   ├── start-mcp.sh                                 # 一键离线启动（stdio / http / selftest，自动设 NO_PROXY）
+│   └── test/selftest.ts                             # 离线单测 + 真实 stdio/HTTP/Web 壳全链路集成测试 + 脱敏扫描
+├── qa-graph/                                        # [阶段 2] Git 版本化轻量 UI-API 业务依赖图谱（5 类节点 + 2 跳召回）
 ├── poc-framework/                                   # [V1.1+] DrissionPage 精华 + Playwright TS 封装层（18/18 离线自检）
 │   ├── core/                                        # MicroAppDriver / HybridSession(四通道嗅探) / SeedLedger / VisualFallback / CDP Fixtures
 │   ├── components/                                  # ElementPlusAdapter（Teleport/只读下拉/防分页器与跨字段假绿/双通道 Toast）
@@ -64,6 +70,8 @@ ZHLX-AI-tester/
 
 ```bash
 node reusable-kit/test/selftest.mjs
+node poc-framework/test/selftest.ts
+node mcp-server/test/selftest.ts
 ```
 
 ### 2. 双通道免登录态初始化（推荐，前期可手动登录，后续全自动免重登）
