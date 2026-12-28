@@ -22,6 +22,7 @@ import {
   type SaveConfigInput,
 } from './env-config.ts';
 import type { AuthLoginMode, AuthLoginRunner } from './auth-login-runner.ts';
+import type { FailureClusterStore } from './failure-cluster.ts';
 
 export interface WebShellDeps {
   workspaceRoot: string;
@@ -29,6 +30,7 @@ export interface WebShellDeps {
   jobManager: TestJobManager;
   ragEngine: HybridQaRagEngine;
   authLoginRunner: AuthLoginRunner;
+  clusterStore?: FailureClusterStore;
   audit: AuditLogger;
   envObj: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
@@ -290,9 +292,24 @@ export function createWebShellHandlers(deps: WebShellDeps) {
       return true;
     }
 
-    // 4. 面板 2：任务列表（含并发元数据）
+    // 4. 面板 2：任务列表（含并发元数据与失败簇摘要）
+    if (method === 'GET' && pathname === '/api/clusters') {
+      const clusters = deps.clusterStore ? deps.clusterStore.listClusters(50) : [];
+      sendJson(ctx.res, 200, { clusters });
+      return true;
+    }
+
     if (method === 'GET' && pathname === '/api/jobs') {
-      const jobs = deps.jobManager.listJobs(30);
+      const jobs = deps.jobManager.listJobs(30).map((j) => {
+        if (!deps.clusterStore) return j;
+        return {
+          ...j,
+          cases: j.cases.map((c) => ({
+            ...c,
+            clusterInfo: deps.clusterStore!.getCaseClusterState(c.file || j.suiteOrSpec, c.title || c.caseId),
+          })),
+        };
+      });
       const activeCount = jobs.filter((j) => j.status === 'running').length;
       const queuedCount = jobs.filter((j) => j.status === 'queued').length;
       sendJson(ctx.res, 200, {
@@ -607,6 +624,7 @@ export function renderWebShellHtml(version = '1.3.0'): string {
   .b-bug { background: var(--bug-bg); color: var(--bug); }
   .b-noapi { background: var(--noapi-bg); color: var(--noapi); border: 1px solid #fbcfe8; }
   .b-muted { background: #f1f5f9; color: #475569; }
+  .b-skipped { background: #f1f5f9; color: #64748b; border: 1px solid #cbd5e1; }
   .b-running { background: #dbeafe; color: #1d4ed8; }
 
   /* 提示条与代码块 */
@@ -1066,7 +1084,7 @@ export function renderWebShellHtml(version = '1.3.0'): string {
         </div>
 
         <div class="grid-4">
-          <div class="kpi pass"><span class="kpi-label">PASS（确定通过）</span><span class="kpi-val" id="evPass">0</span></div>
+          <div class="kpi pass"><span class="kpi-label">PASS（确定通过）</span><div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;"><span class="kpi-val" id="evPass">0</span><span class="badge b-skipped" id="evSkipMeta">SKIP: 0</span></div></div>
           <div class="kpi locator"><span class="kpi-label">FAIL_LOCATOR（定位/时序）</span><span class="kpi-val" id="evLocator">0</span></div>
           <div class="kpi fix"><span class="kpi-label">FIX_CASE（用例/假绿/环境）</span><span class="kpi-val" id="evFix">0</span></div>
           <div class="kpi bug"><span class="kpi-label">SUSPECT_BUG（疑似系统缺陷）</span><span class="kpi-val" id="evBug">0</span></div>
@@ -1357,8 +1375,14 @@ export function renderWebShellHtml(version = '1.3.0'): string {
   }
 
   function statusBadge(s) {
-    const cls = s === 'completed' ? 'b-pass' : s === 'running' ? 'b-running' : s === 'failed' || s === 'timeout' ? 'b-bug' : 'b-muted';
+    const cls = s === 'completed' || s === 'passed' ? 'b-pass' : s === 'running' ? 'b-running' : s === 'skipped' ? 'b-skipped' : s === 'failed' || s === 'timeout' || s === 'timedOut' ? 'b-bug' : 'b-muted';
     return '<span class="badge ' + cls + '">' + esc(s) + '</span>';
+  }
+
+  function caseStatusBadge(s) {
+    if (s === 'passed') return '<span class="badge b-pass">passed</span>';
+    if (s === 'skipped') return '<span class="badge b-skipped">skipped</span>';
+    return '<span class="badge b-bug">' + esc(s || 'failed') + '</span>';
   }
 
   function switchPanel(name) {
@@ -1637,7 +1661,7 @@ export function renderWebShellHtml(version = '1.3.0'): string {
       tbody.innerHTML = state.jobs.map((j) => {
         const canCancel = j.status === 'queued' || j.status === 'running';
         const dur = j.durationBreakdown ? ((j.durationBreakdown.totalMs / 1000).toFixed(1) + 's') : '-';
-        const prog = j.summary ? (j.summary.passed + '/' + j.summary.total + (j.summary.noApiCount > 0 ? (' (NO_API=' + j.summary.noApiCount + ')') : '')) : '0/0';
+        const prog = j.summary ? (j.summary.passed + '/' + j.summary.total + (j.summary.skipped > 0 ? (' (SKIP=' + j.summary.skipped + ')') : '') + (j.summary.noApiCount > 0 ? (' (NO_API=' + j.summary.noApiCount + ')') : '')) : '0/0';
         return '<tr>' +
           '<td class="mono">' + esc(j.jobId) + '</td>' +
           '<td class="mono">' + esc(j.suiteOrSpec) + '</td>' +
@@ -1699,23 +1723,34 @@ export function renderWebShellHtml(version = '1.3.0'): string {
 
   function renderEvidence(job) {
     if (!job) {
-      $('evPass').textContent = '0'; $('evLocator').textContent = '0'; $('evFix').textContent = '0'; $('evBug').textContent = '0';
+      $('evPass').textContent = '0'; $('evSkipMeta').textContent = 'SKIP: 0'; $('evLocator').textContent = '0'; $('evFix').textContent = '0'; $('evBug').textContent = '0';
       $('noApiBanner').style.display = 'none';
       $('evidenceMetaLabel').textContent = '未选中任务';
       $('caseTableBody').innerHTML = '<tr><td colspan="8" class="muted">请先选择或运行一个任务。</td></tr>';
       return;
     }
     const vc = (job.summary && job.summary.verdictCounts) || { PASS: 0, FAIL_LOCATOR: 0, FIX_CASE: 0, SUSPECT_BUG: 0 };
-    $('evPass').textContent = String(vc.PASS || 0);
+    const passCount = typeof (job.summary && job.summary.passed) === 'number' ? job.summary.passed : (vc.PASS || 0);
+    const skipCount = (job.summary && job.summary.skipped) || 0;
+    $('evPass').textContent = String(passCount);
+    $('evSkipMeta').textContent = 'SKIP: ' + skipCount;
     $('evLocator').textContent = String(vc.FAIL_LOCATOR || 0);
     $('evFix').textContent = String(vc.FIX_CASE || 0);
     $('evBug').textContent = String(vc.SUSPECT_BUG || 0);
-    $('evidenceMetaLabel').textContent = job.suiteOrSpec + ' ｜ mode=' + job.mode + ' ｜ workers=' + job.workers + ' ｜ prefix=' + job.autoDataPrefix;
+    $('evidenceMetaLabel').textContent = job.suiteOrSpec + ' ｜ mode=' + job.mode + ' ｜ workers=' + job.workers + ' ｜ prefix=' + job.autoDataPrefix + (skipCount > 0 ? (' ｜ SKIP=' + skipCount) : '');
 
     const noApiCount = (job.summary && job.summary.noApiCount) || 0;
-    if (noApiCount > 0) {
+    const isStaleReceipt = job.receiptStatus === 'STALE';
+    if (noApiCount > 0 || isStaleReceipt) {
       $('noApiBanner').style.display = 'block';
-      $('noApiBanner').textContent = 'ADR-07 防假绿拦截生效：本次任务检测到 ' + noApiCount + ' 条用例触发 NO_API（业务接口捕获数为 0），已强制降级为 FIX_CASE 禁止通过！';
+      const msgs = [];
+      if (noApiCount > 0) {
+        msgs.push('ADR-07 防假绿拦截生效：检测到 ' + noApiCount + ' 条用例触发 NO_API（业务接口捕获数为 0），已强制降级为 FIX_CASE 禁止通过！');
+      }
+      if (isStaleReceipt) {
+        msgs.push('STALE 陈旧回执警示：' + ((job.receiptReasons || []).join('；') || '当前回执落后于最新代码提交，请重跑验证'));
+      }
+      $('noApiBanner').textContent = msgs.join(' ｜ ');
     } else {
       $('noApiBanner').style.display = 'none';
     }
@@ -1730,12 +1765,22 @@ export function renderWebShellHtml(version = '1.3.0'): string {
       const signals = [];
       if (c.noApi) signals.push('<span class="badge b-noapi">NO_API 假绿拦截</span>');
       if (c.warnFallback) signals.push('<span class="badge b-locator">WARN_FALLBACK</span>');
-      const isFailed = c.status !== 'passed' || c.noApi;
+      if (c.clusterInfo && c.clusterInfo.persistentFailure) {
+        signals.push('<span class="badge b-bug">PERSISTENT_FAILURE</span>');
+      } else if (c.clusterInfo && (c.clusterInfo.state === 'flaky_watch' || c.clusterInfo.state === 'quarantined')) {
+        signals.push('<span class="badge b-locator">' + esc(c.clusterInfo.state) + '</span>');
+      }
+      if (Array.isArray(c.locatorCandidates) && c.locatorCandidates.length > 0) {
+        signals.push('<span class="badge b-fix">Top-' + c.locatorCandidates.length + ' 候选</span>');
+      }
+      const isSkipped = c.status === 'skipped' && !c.noApi;
+      const isFailed = !isSkipped && (c.status !== 'passed' || c.noApi);
+      const verdictHtml = isSkipped ? '<span class="badge b-skipped">SKIPPED</span>' : verdictBadge(c.verdict);
       return '<tr>' +
         '<td class="mono">' + esc(c.caseId) + '</td>' +
         '<td>' + esc(c.title) + '</td>' +
-        '<td>' + statusBadge(c.status === 'passed' ? 'completed' : c.status === 'skipped' ? 'queued' : 'failed') + '</td>' +
-        '<td>' + verdictBadge(c.verdict) + '</td>' +
+        '<td>' + caseStatusBadge(c.status) + '</td>' +
+        '<td>' + verdictHtml + '</td>' +
         '<td>' + (signals.length ? signals.join(' ') : '<span class="muted">正常</span>') + '</td>' +
         '<td class="mono">' + ((c.durationMs || 0) / 1000).toFixed(2) + 's</td>' +
         '<td class="muted" style="max-width:260px;word-break:break-word;">' + esc((c.errorMessage || '').slice(0, 140) || '-') + '</td>' +

@@ -33,6 +33,14 @@ import { checkEnvAuthStatus } from '../src/auth-inspector.ts';
 import { parsePlaywrightJsonReport, killProcessTree } from '../src/job-manager.ts';
 import { createTestMcpServer } from '../src/server.ts';
 import { renderQaGraphHtml } from '../src/qa-rag.ts';
+import {
+  buildFailureBundle,
+  FailureClusterStore,
+  mergeBundleEvidence,
+  SnapshotMismatchError,
+  validateVerificationReceipt,
+} from '../src/failure-cluster.ts';
+import { runGuardrailEvalScorecard } from '../src/eval-harness.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MCP_ROOT = path.resolve(HERE, '..');
@@ -1177,6 +1185,243 @@ try {
       await started.close();
       await srv.shutdown();
     }
+  });
+
+  await runTest('web-shell (A4): 面板 3 skipped 专属灰标/禁 AI 归因 + KPI 清晰区分 PASS 与 SKIP', async () => {
+    const srv = createTestMcpServer({
+      workspaceRoot: REPO_ROOT,
+      runtimeDir: path.join(tmpDir, 'runtime-a4'),
+      envObj: { APP_BASE_URL: 'http://127.0.0.1:9000' },
+      executor: async (ctx) => ({
+        exitCode: 0,
+        cases: [
+          {
+            caseId: 'case_001',
+            title: '正常通过用例',
+            file: ctx.job.suiteOrSpec,
+            status: 'passed',
+            verdict: 'PASS',
+            durationMs: 120,
+            retries: 0,
+            noApi: false,
+            warnFallback: false,
+            annotations: [],
+            attachments: [],
+          },
+          {
+            caseId: 'case_002',
+            title: '条件跳过用例',
+            file: ctx.job.suiteOrSpec,
+            status: 'skipped',
+            verdict: 'PASS',
+            durationMs: 0,
+            retries: 0,
+            noApi: false,
+            warnFallback: false,
+            annotations: [],
+            attachments: [],
+          },
+        ],
+      }),
+    });
+    const started = await srv.startHttp({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${started.port}`;
+    try {
+      const job = srv.jobManager.startJob({ suiteOrSpec: 'poc-smoke', baseUrl: 'http://127.0.0.1:9000' });
+      const res = await srv.jobManager.waitForJobResult(job.jobId, 5);
+      assert.equal(res.job.summary.passed, 1);
+      assert.equal(res.job.summary.skipped, 1);
+      assert.equal(res.job.summary.verdictCounts.PASS, 1, 'skipped 不应虚增 verdictCounts.PASS');
+
+      const html = await (await fetch(`${base}/`)).text();
+      assert.ok(html.includes('id="evSkipMeta"'), '面板 3 必须显式区分 PASS 与 SKIP');
+      assert.ok(html.includes('caseStatusBadge') && html.includes('b-skipped'));
+      assert.equal(html.includes("c.status === 'skipped' ? 'queued'"), false, '禁止把 skipped 误显为 queued');
+    } finally {
+      await started.close();
+      await srv.shutdown();
+    }
+  });
+
+  await runTest('triage-engine (P0-#1): 自动提取 LOCATOR_CANDIDATES Top-5 候选喂入 35B 归因与计划', async () => {
+    let seenPrompt = '';
+    const srv = createTestMcpServer({
+      workspaceRoot: REPO_ROOT,
+      runtimeDir: path.join(tmpDir, 'runtime-p0-cands'),
+      envObj: { APP_BASE_URL: 'http://127.0.0.1:9000' },
+      llmClassifier: {
+        classify: async (prompt: string) => {
+          seenPrompt = prompt;
+          return {
+            fail_reason: 'locator_stale',
+            evidence: '按钮已更名为新增入库单',
+            suggestion: '改为 getByRole("button", { name: "新增入库单" })',
+          };
+        },
+      },
+    });
+    const r = await srv.triageEngine.triage({
+      caseId: 'TC_001',
+      caseTitle: '点击新建按钮',
+      specFile: 'poc-framework/tests/poc-verify.spec.ts',
+      errorMessage: 'Timeout 10000ms exceeded waiting for getByRole("button", { name: "新建入库单" })',
+      annotations: [
+        {
+          type: 'LOCATOR_CANDIDATES',
+          description: JSON.stringify({
+            query: '新建入库单',
+            candidates: [
+              {
+                role: 'button',
+                name: '新增入库单',
+                score: 0.89,
+                matchReason: 'edit-distance(1)',
+                suggestedLocator: "getByRole('button', { name: '新增入库单' })",
+              },
+            ],
+          }),
+        },
+      ],
+    });
+    assert.equal(r.triageLayer, 'llm35b');
+    assert.equal(r.rootCauseEnum, 'locator_stale');
+    assert.equal(r.locatorCandidates?.length, 1);
+    assert.ok(seenPrompt.includes('TopLocatorCandidates') && seenPrompt.includes('新增入库单'));
+    assert.ok(r.planMarkdown.includes('近邻控件候选') && r.planMarkdown.includes('新增入库单'));
+    await srv.shutdown();
+  });
+
+  await runTest('failure-cluster & receipt (P1-#4): STALE 回执 + FailureBundle 快照锁 + 5 态指纹状态机与持久失败护栏', async () => {
+    const clusterPath = path.join(tmpDir, 'runtime-p1-cluster', 'failure-clusters.json');
+    const store = new FailureClusterStore(clusterPath);
+    let llmCalls = 0;
+
+    const srv = createTestMcpServer({
+      workspaceRoot: REPO_ROOT,
+      runtimeDir: path.join(tmpDir, 'runtime-p1-cluster'),
+      envObj: { APP_BASE_URL: 'http://127.0.0.1:9000' },
+      llmClassifier: {
+        classify: async () => {
+          llmCalls += 1;
+          return { fail_reason: 'locator_stale', evidence: 'should be skipped on persistent failure' };
+        },
+      },
+      executor: async (ctx) => ({
+        exitCode: 1,
+        cases: [
+          {
+            caseId: 'case_001',
+            title: '持久失败用例',
+            file: ctx.job.suiteOrSpec,
+            status: 'failed',
+            verdict: 'FAIL_LOCATOR',
+            durationMs: 250,
+            retries: 0,
+            noApi: false,
+            warnFallback: false,
+            errorMessage: 'Timeout 10000ms exceeded waiting for locator(".btn-old")',
+            annotations: [],
+            attachments: [],
+          },
+        ],
+      }),
+    });
+
+    // 1) 连续失败 3 次 -> 进入 flaky_watch 并命中持久失败护栏（从未 PASS）
+    let lastJobId = '';
+    for (let i = 0; i < 3; i++) {
+      const j = srv.jobManager.startJob({ suiteOrSpec: 'poc-smoke', baseUrl: 'http://127.0.0.1:9000' });
+      const done = await srv.jobManager.waitForJobResult(j.jobId, 5);
+      lastJobId = done.job.jobId;
+      assert.ok(done.job.snapshotId);
+      assert.ok(done.job.failureBundlePaths?.case_001 && fs.existsSync(done.job.failureBundlePaths.case_001));
+    }
+
+    const clusters = srv.clusterStore.listClusters();
+    assert.equal(clusters.length, 1);
+    assert.equal(clusters[0].state, 'flaky_watch');
+    assert.equal(clusters[0].consecutiveFailures, 3);
+
+    // 2) 对持久失败用例调用 triage -> 自动跳过 35B（llmCalls=0）并标 persistentFailureSkipped
+    const lastJob = srv.jobManager.getJob(lastJobId)!;
+    const tri = await srv.triageEngine.triage({ job: lastJob, caseId: 'case_001' });
+    assert.equal(tri.persistentFailureSkipped, true);
+    assert.equal(tri.allowPatch, false);
+    assert.equal(llmCalls, 0, '持久失败用例不得消耗 35B 算力做无意义自愈');
+
+    // 3) 跨 snapshotId 拼凑 FailureBundle -> 立即抛 SnapshotMismatchError
+    const b1 = buildFailureBundle(lastJob, 0);
+    const b2 = { ...b1, snapshotId: 'snap_other_run_9999' };
+    assert.throws(() => mergeBundleEvidence([b1, b2]), SnapshotMismatchError);
+    await assert.rejects(
+      () => srv.triageEngine.triage({ job: lastJob, caseId: 'case_001', snapshotId: 'snap_other_run_9999' }),
+      SnapshotMismatchError,
+    );
+
+    // 4) STALE 回执检测
+    const staleRes = validateVerificationReceipt({
+      job: { ...lastJob, finishedAt: '2026-12-14T08:00:00.000Z' },
+      currentCommitAt: '2026-12-14T09:00:00.000Z',
+    });
+    assert.equal(staleRes.status, 'STALE');
+
+    // 5) 独立验证状态机完整流转：flaky_watch -> quarantined (5 败) -> recovered (2 过) -> resolved
+    for (let i = 0; i < 5; i++) {
+      store.recordJobOutcome({
+        jobId: `j_fail_${i}`,
+        suiteOrSpec: 'poc-framework/tests/poc-verify.spec.ts',
+        cases: [
+          {
+            caseId: 'c1',
+            title: '状态机演练用例',
+            file: 'poc-framework/tests/poc-verify.spec.ts',
+            status: 'failed',
+            verdict: 'FAIL_LOCATOR',
+            durationMs: 100,
+            retries: 0,
+            noApi: false,
+            warnFallback: false,
+            errorMessage: 'Timeout 5000ms exceeded',
+            annotations: [],
+            attachments: [],
+          },
+        ],
+      });
+    }
+    assert.equal(store.listClusters()[0].state, 'quarantined');
+    for (let i = 0; i < 2; i++) {
+      store.recordJobOutcome({
+        jobId: `j_pass_${i}`,
+        suiteOrSpec: 'poc-framework/tests/poc-verify.spec.ts',
+        cases: [
+          {
+            caseId: 'c1',
+            title: '状态机演练用例',
+            file: 'poc-framework/tests/poc-verify.spec.ts',
+            status: 'passed',
+            verdict: 'PASS',
+            durationMs: 100,
+            retries: 0,
+            noApi: false,
+            warnFallback: false,
+            annotations: [],
+            attachments: [],
+          },
+        ],
+      });
+    }
+    assert.equal(store.listClusters()[0].state, 'recovered');
+    assert.equal(store.markResolved(store.listClusters()[0].fingerprint), true);
+    assert.equal(store.listClusters()[0].state, 'resolved');
+    await srv.shutdown();
+  });
+
+  await runTest('eval-harness (P1-#5): 独立 8 类故障注入护栏评测集（要求 8/8 = 100% 检出）', () => {
+    const scorecard = runGuardrailEvalScorecard(REPO_ROOT);
+    assert.equal(scorecard.total, 8);
+    assert.equal(scorecard.detected, 8, `护栏评测集未满检出：${JSON.stringify(scorecard.cases.filter((c) => !c.detected))}`);
+    assert.equal(scorecard.score, 1);
+    assert.equal(scorecard.passed, true);
   });
 
   await runTest('security: mcp-server/ 与 qa-graph/ 全目录高危凭据与内部业务标识脱敏红线扫描', () => {

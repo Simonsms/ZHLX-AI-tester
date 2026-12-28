@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { ensureNoProxyHosts } from '../../poc-framework/core/cdp-helper.ts';
 import type {
   FourStateVerdict,
@@ -29,6 +29,13 @@ import {
   validateTargetUrl,
 } from './guardrails.ts';
 import { resolveAbsoluteAuthFile } from './env-config.ts';
+import {
+  buildFailureBundle,
+  createSnapshotId,
+  extractLocatorCandidatesFromAnnotations,
+  FailureClusterStore,
+  validateVerificationReceipt,
+} from './failure-cluster.ts';
 
 export const TERMINAL_JOB_STATUSES = new Set<JobStatus>([
   'completed',
@@ -81,7 +88,24 @@ export interface JobManagerOptions {
   envRegistry?: Record<string, string>;
   envObj?: Record<string, string | undefined>;
   executor?: JobExecutor;
+  clusterStore?: FailureClusterStore;
   onJobEvent?: (event: string, payload: Record<string, unknown>) => void;
+}
+
+/** 安全读取工作区当前 Git HEAD 提交 SHA 与提交时间（非 Git 环境或超时优雅降级） */
+function readWorkspaceGitHead(workspaceRoot: string): { sha: string; commitAt?: string } {
+  try {
+    const out = execFileSync('git', ['log', '-1', '--format=%H|%cI'], {
+      cwd: workspaceRoot,
+      encoding: 'utf8',
+      timeout: 1_500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const [sha, commitAt] = out.split('|');
+    return { sha: sha || 'unknown', commitAt: commitAt || undefined };
+  } catch {
+    return { sha: 'unknown' };
+  }
 }
 
 /** 跨平台强制清理子进程树，防止残留僵尸 Chromium / Node worker */
@@ -254,6 +278,8 @@ export function parsePlaywrightJsonReport(jsonPath: string): TestCaseSummary[] {
           annotations,
         });
 
+        const locatorCandidates = extractLocatorCandidatesFromAnnotations(annotations);
+
         out.push({
           caseId: `case_${String(seq).padStart(3, '0')}`,
           title: [...nextTitles, specTitle].filter(Boolean).join(' > ') || `case_${seq}`,
@@ -266,6 +292,7 @@ export function parsePlaywrightJsonReport(jsonPath: string): TestCaseSummary[] {
           warnFallback: classified.warnFallback,
           errorMessage: errObj?.message,
           errorStack: errObj?.stack,
+          ...(locatorCandidates ? { locatorCandidates } : {}),
           annotations,
           attachments,
         });
@@ -405,6 +432,7 @@ export class TestJobManager {
   private readonly envRegistry: Record<string, string>;
   private readonly envObj: Record<string, string | undefined>;
   private readonly executor: JobExecutor;
+  private readonly clusterStore?: FailureClusterStore;
   private readonly onJobEvent?: (event: string, payload: Record<string, unknown>) => void;
 
   private readonly jobs = new Map<string, TestJobRecord>();
@@ -424,6 +452,7 @@ export class TestJobManager {
     this.allowedSpecRoots = options.allowedSpecRoots ?? DEFAULT_SPEC_ROOTS;
     this.envRegistry = options.envRegistry ?? this.parseEnvRegistry();
     this.executor = options.executor ?? defaultPlaywrightExecutor;
+    this.clusterStore = options.clusterStore;
     this.onJobEvent = options.onJobEvent;
     this.emitter.setMaxListeners(100);
     fs.mkdirSync(path.join(this.runtimeDir, 'jobs'), { recursive: true });
@@ -484,6 +513,8 @@ export class TestJobManager {
 
     const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const autoDataPrefix = ensureAutoDataPrefix(input.autoDataPrefix || 'AUTO_WB_', jobId.slice(-6));
+    const gitHead = readWorkspaceGitHead(this.workspaceRoot);
+    const snapshotId = createSnapshotId(jobId, gitHead.sha);
 
     const record: TestJobRecord = {
       jobId,
@@ -499,6 +530,8 @@ export class TestJobManager {
       authRole,
       cdpUrl,
       autoDataPrefix,
+      snapshotId,
+      commitSha: gitHead.sha,
       createdAt: new Date().toISOString(),
       pollCount: 0,
       fastPollCount: 0,
@@ -789,6 +822,50 @@ export class TestJobManager {
         job.status = 'failed';
         job.verdict = this.pickAggregateVerdict(job);
       }
+
+      // P1 #4：为失败用例落盘快照锁定的 FailureBundle，并执行回执验真与失败簇状态机更新
+      const bundlePaths: Record<string, string> = {};
+      for (let idx = 0; idx < job.cases.length; idx++) {
+        const c = job.cases[idx];
+        if ((c.status !== 'passed' && c.status !== 'skipped') || c.noApi) {
+          try {
+            const bundle = buildFailureBundle(job, idx);
+            const safeCaseId = c.caseId.replace(/[^a-zA-Z0-9._-]+/g, '_');
+            const bundlePath = path.join(jobDir, `failure-bundle-${safeCaseId}.json`);
+            fs.writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), 'utf8');
+            bundlePaths[c.caseId] = bundlePath;
+          } catch {
+            // ignore non-fatal bundle write error
+          }
+        }
+      }
+      if (Object.keys(bundlePaths).length > 0) {
+        job.failureBundlePaths = bundlePaths;
+      }
+
+      const latestHead = readWorkspaceGitHead(this.workspaceRoot);
+      let specMtimeMs: number | undefined;
+      try {
+        if (job.resolvedSpecPath && fs.existsSync(job.resolvedSpecPath)) {
+          specMtimeMs = fs.statSync(job.resolvedSpecPath).mtimeMs;
+        }
+      } catch {
+        // ignore stat error
+      }
+      const receipt = validateVerificationReceipt({
+        job,
+        currentCommitSha: latestHead.sha,
+        currentCommitAt: latestHead.commitAt,
+        specMtimeMs,
+      });
+      job.receiptStatus = receipt.status;
+      job.receiptReasons = receipt.reasons;
+      if (receipt.reasons.length > 0) {
+        job.warnings.push(...receipt.reasons);
+      }
+      if (this.clusterStore && job.cases.length > 0) {
+        this.clusterStore.recordJobOutcome(job);
+      }
     } catch (err) {
       const finishedMs = Date.now();
       job.finishedAt = new Date(finishedMs).toISOString();
@@ -823,11 +900,14 @@ export class TestJobManager {
 
     for (const c of job.cases) {
       if (c.status === 'passed' && !c.noApi) passed += 1;
-      else if (c.status === 'skipped') skipped += 1;
+      else if (c.status === 'skipped' && !c.noApi) skipped += 1;
       else failed += 1;
       if (c.noApi) noApiCount += 1;
       if (c.warnFallback) warnFallbackCount += 1;
-      verdictCounts[c.verdict] = (verdictCounts[c.verdict] || 0) + 1;
+      // A4 修复：正常 skipped 用例仅计入 summary.skipped，不虚增 verdictCounts.PASS
+      if (c.status !== 'skipped' || c.noApi) {
+        verdictCounts[c.verdict] = (verdictCounts[c.verdict] || 0) + 1;
+      }
     }
 
     job.summary = {

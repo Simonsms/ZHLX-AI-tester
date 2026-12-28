@@ -89,8 +89,8 @@ export class BaseMicroPage {
     opts: { settleMs?: number; readyTimeoutMs?: number; readyButtonRe?: RegExp } = {},
   ): Promise<Locator | Frame> {
     const baseURL = this.options.baseURL || process.env.APP_BASE_URL || this.page.url() || 'http://127.0.0.1';
-    // 若已传入 readyButtonRe，改由 waitForReadyScope 命中即放行，将固定 settleMs 压缩至 200ms 提速
-    const defaultSettleMs = opts.readyButtonRe ? 200 : 1500;
+    // A3 优化：若已传入 readyButtonRe，直接由 waitForReadyScope 命中即放行（settleMs=0）；否则压缩默认 settleMs 至 300ms
+    const defaultSettleMs = opts.readyButtonRe ? 0 : 300;
     await navigateToModuleRoute(this.page, baseURL, route, { settleMs: opts.settleMs ?? defaultSettleMs });
     const envReadyMs = Number(process.env.POC_READY_TIMEOUT_MS || 0);
     const timeoutMs = opts.readyTimeoutMs ?? Math.max(20_000, Number.isFinite(envReadyMs) ? envReadyMs : 0);

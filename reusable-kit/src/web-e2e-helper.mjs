@@ -216,24 +216,52 @@ export async function installGuideBlocker(context) {
 }
 
 /**
- * 主动关闭/清理当前页面的 driver.js 新手引导遮罩。
+ * 主动关闭/清理当前页面的 driver.js / el-tour 新手引导遮罩。
  * 关键避坑：展开 Element Plus 下拉框（如租户/表单下拉）之前须先调用，
  * 否则展开后再清理会触发外部点击导致下拉菜单瞬间收起。
+ *
+ * A2 性能优化：入口先做 O(1) `document.querySelector` 存在性探测，常规业务页无引导遮罩时直接返回，
+ * 彻底跳过在大表格页全文档扫描 `button, [class*="close"]` 引发的 6~14s 重排耗时。
  */
 export async function dismissDriverGuide(page) {
+  const hasGuide = await page
+    .evaluate((selectors) => {
+      for (const sel of selectors) {
+        if (document.querySelector(sel)) return true;
+      }
+      return false;
+    }, GUIDE_OVERLAY_SELECTORS)
+    .catch(() => false);
+
+  if (!hasGuide) {
+    return { closed: '', removed: 0 };
+  }
+
   const closed = await page
     .evaluate((labels) => {
-      const nodes = Array.from(
-        document.querySelectorAll('button, [role="button"], .driver-popover-close-btn, [class*="close"]'),
+      // 优先限定在已知引导浮层内部查找关闭按钮，避免整页重排；未命中再回退扫描可见关闭控件
+      const roots = Array.from(
+        document.querySelectorAll('.driver-popover, .el-tour, .el-tour__content, [id^="driver-"]'),
       );
-      for (const el of nodes) {
-        const text = (el.innerText || '').trim();
-        if (el.offsetParent !== null && text && labels.includes(text)) {
-          el.click();
-          return text;
+      const tryClick = (nodes) => {
+        for (const el of nodes) {
+          const text = (el.innerText || '').trim();
+          if (el.offsetParent !== null && text && labels.includes(text)) {
+            el.click();
+            return text;
+          }
         }
+        return '';
+      };
+      for (const root of roots) {
+        const hit = tryClick(
+          Array.from(root.querySelectorAll('button, [role="button"], .driver-popover-close-btn, [class*="close"]')),
+        );
+        if (hit) return hit;
       }
-      return '';
+      return tryClick(
+        Array.from(document.querySelectorAll('button, [role="button"], .driver-popover-close-btn, [class*="close"]')),
+      );
     }, GUIDE_CLOSE_LABELS)
     .catch(() => '');
 
@@ -548,11 +576,37 @@ export async function loginApp(page, opts = {}) {
 
 /**
  * 路由直达导航（避坑：SPA 在子表单页重复点同名菜单不会回列表，反复点「业务域」会残留悬浮层遮挡列表）
+ * A3 优化：支持传入 readyButtonRe / readySelector 命中即放行；无就绪信号时默认 settleMs 压降至 300ms。
  */
-export async function navigateToModuleRoute(page, baseURL, route, { navTimeout = 45000, settleMs = 1500 } = {}) {
+export async function navigateToModuleRoute(
+  page,
+  baseURL,
+  route,
+  { navTimeout = 45000, settleMs = 300, readyButtonRe = null, readySelector = '', readyTimeoutMs = 8000 } = {},
+) {
   const url = /^https?:\/\//i.test(route) ? route : new URL(route, baseURL).href;
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: navTimeout });
-  if (settleMs > 0) await page.waitForTimeout(settleMs);
+
+  let readyHit = false;
+  if (readyButtonRe && typeof page.getByRole === 'function') {
+    readyHit = await page
+      .getByRole('button', { name: readyButtonRe })
+      .first()
+      .waitFor({ state: 'visible', timeout: readyTimeoutMs })
+      .then(() => true)
+      .catch(() => false);
+  } else if (readySelector && typeof page.locator === 'function') {
+    readyHit = await page
+      .locator(readySelector)
+      .first()
+      .waitFor({ state: 'visible', timeout: readyTimeoutMs })
+      .then(() => true)
+      .catch(() => false);
+  }
+
+  if (!readyHit && settleMs > 0) {
+    await page.waitForTimeout(settleMs);
+  }
   await dismissDriverGuide(page);
   return page.url();
 }

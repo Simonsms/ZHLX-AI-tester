@@ -15,7 +15,45 @@ import type { Locator, Page, Response } from '@playwright/test';
 import { dismissDriverGuide } from '../../reusable-kit/src/web-e2e-helper.mjs';
 
 export type ClickStrategy = 'native' | 'after-dismiss-guide' | 'coordinate-fallback';
-export type FillStrategy = 'native-fill' | 'press-sequentially' | 'iframe-realm' | 'ime-composition';
+export type FillStrategy = 'native-fill' | 'press-sequentially' | 'iframe-realm' | 'cdp-keyboard' | 'ime-composition';
+export type ActionErrorCode = 'ACTION_PRE_DISPATCH_TIMEOUT' | 'ACTION_MAY_HAVE_COMMITTED';
+
+/**
+ * 源自 e2e-inc/e2e (`actions.ts`) 的动作提交不确定性异常分类：
+ *   - ACTION_PRE_DISPATCH_TIMEOUT：动作发出前超时，可安全重试；
+ *   - ACTION_MAY_HAVE_COMMITTED：点击/提交已派发后超时或页面销毁，严禁盲目重试防业务双写。
+ */
+export class ActionDispatchedError extends Error {
+  readonly code: ActionErrorCode;
+  readonly retryable: boolean;
+  readonly phase: 'pre-dispatch' | 'post-dispatch';
+
+  constructor(
+    code: ActionErrorCode,
+    message: string,
+    opts?: { retryable?: boolean; cause?: unknown },
+  ) {
+    super(message);
+    this.name = 'ActionDispatchedError';
+    this.code = code;
+    this.phase = code === 'ACTION_MAY_HAVE_COMMITTED' ? 'post-dispatch' : 'pre-dispatch';
+    this.retryable = opts?.retryable ?? (code !== 'ACTION_MAY_HAVE_COMMITTED');
+    if (opts?.cause !== undefined) {
+      (this as { cause?: unknown }).cause = opts.cause;
+    }
+  }
+}
+
+const POST_DISPATCH_ERROR_RE =
+  /ACTION_MAY_HAVE_COMMITTED|Execution context was destroyed|frame was detached|Target page, context or browser has been closed|Target closed|navigation interrupted/i;
+
+export function isActionMayHaveCommittedError(err: unknown): boolean {
+  if (err instanceof ActionDispatchedError) {
+    return err.code === 'ACTION_MAY_HAVE_COMMITTED';
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return POST_DISPATCH_ERROR_RE.test(msg);
+}
 
 export interface SafeClickOptions {
   timeout?: number;
@@ -30,7 +68,7 @@ export interface SafeClickResult {
 }
 
 export interface SafeFillOptions {
-  /** auto: ASCII 走 pressSequentially，非 ASCII 走同 Realm / IME；native-first: 先试原生 fill 再校验兜底；sandbox-safe: 强制沙箱安全路径 */
+  /** auto: 短 ASCII 走 pressSequentially、长纯 ASCII 优先 fill 直注校验，非 ASCII 走同 Realm / IME；native-first: 先试原生 fill 再校验兜底；sandbox-safe: 强制沙箱安全路径 */
   mode?: 'auto' | 'native-first' | 'sandbox-safe';
   /** 子应用隐藏 iframe 选择器，默认自动尝试探测 iframe[name^="micro-app"] */
   subAppIframeSelector?: string;
@@ -38,6 +76,10 @@ export interface SafeFillOptions {
   verify?: boolean;
   /** pressSequentially 按键间隔 ms（默认 15） */
   keyDelayMs?: number;
+  /** auto 模式下纯 ASCII 改走 fill() 一次注入的字符数阈值（默认 64，解决 256/1000 字符逐键耗时 31~38s 瓶颈） */
+  longAsciiFillThreshold?: number;
+  /** 非 ASCII 文本在无隐藏 iframe 时是否优先走 CDP Input.dispatchKeyEvent 硬件键盘通道（默认 true） */
+  allowCdpKeyboard?: boolean;
   timeout?: number;
 }
 
@@ -67,6 +109,8 @@ export interface ClickAndWaitApiResult {
   clickStrategy: ClickStrategy;
   response: Response | null;
   durationMs: number;
+  /** 点击已派发但响应超时/未捕获时置 true，提示上游严禁自动盲目重试防重复提交 */
+  mayHaveCommitted?: boolean;
 }
 
 const DEFAULT_IFRAME_SELECTOR = 'iframe[name^="micro-app"], micro-app iframe';
@@ -115,6 +159,15 @@ export class MicroAppDriver {
       await locator.click({ timeout: nativeTimeout });
       return { strategy: 'native' };
     } catch (firstErr) {
+      // P0 #2：若点击已派发导致导航/上下文销毁，动作极可能已提交，禁止重复点击防业务双写
+      if (isActionMayHaveCommittedError(firstErr)) {
+        throw new ActionDispatchedError(
+          'ACTION_MAY_HAVE_COMMITTED',
+          `[ACTION_MAY_HAVE_COMMITTED] safeClick 派发后上下文变更/销毁，禁止自动重试防双写：${firstErr instanceof Error ? firstErr.message : String(firstErr)}`,
+          { retryable: false, cause: firstErr },
+        );
+      }
+
       // P1 / P16：先尝试清理 driver.js 与 Element Plus el-tour 引导遮罩后再重试原生 click()
       const cleaned = await dismissDriverGuide(this.page).catch(() => ({ closed: '', removed: 0 }));
       if (cleaned.closed || cleaned.removed > 0) {
@@ -122,7 +175,14 @@ export class MicroAppDriver {
         try {
           await locator.click({ timeout: nativeTimeout });
           return { strategy: 'after-dismiss-guide' };
-        } catch {
+        } catch (retryErr) {
+          if (isActionMayHaveCommittedError(retryErr)) {
+            throw new ActionDispatchedError(
+              'ACTION_MAY_HAVE_COMMITTED',
+              `[ACTION_MAY_HAVE_COMMITTED] safeClick 清理遮罩重试后上下文变更，禁止继续重试：${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+              { retryable: false, cause: retryErr },
+            );
+          }
           // 清理遮罩后若仍触发跨 Realm 拦截，继续进入坐标兜底判断
         }
       }
@@ -154,14 +214,38 @@ export class MicroAppDriver {
       subAppIframeSelector = DEFAULT_IFRAME_SELECTOR,
       verify = true,
       keyDelayMs = 15,
+      longAsciiFillThreshold = 64,
+      allowCdpKeyboard = true,
       timeout = 10_000,
     } = options;
 
     const text = String(value ?? '');
+    const hasNonAscii = /[^\x00-\x7F]/.test(text);
 
     // 可选原生优先模式：先试标准 fill()，若值未落定再无缝落入沙箱安全路径
     if (mode === 'native-first') {
       await locator.waitFor({ state: 'visible', timeout });
+      await locator.fill(text, { timeout });
+      await locator.blur?.().catch(() => {});
+      const current = await locator.inputValue().catch(() => '');
+      if (current === text) {
+        return { strategy: 'native-fill', value: text, verified: verify };
+      }
+    }
+
+    // A1 提速路径：auto 模式下对纯 ASCII 超长文本（默认 >64 字符）优先走 locator.fill() 一次注入，
+    // 失焦并回读校验一致直接返回；若微前端跨 Realm 导致值未落定再无缝回退到 pressSequentially 慢路径
+    if (
+      mode === 'auto' &&
+      !hasNonAscii &&
+      text.length > longAsciiFillThreshold &&
+      typeof locator.fill === 'function'
+    ) {
+      await locator.waitFor({ state: 'visible', timeout });
+      const disabled = await locator.isDisabled?.().catch(() => false);
+      if (disabled) {
+        throw new Error('safeFill 拒绝执行：目标输入框当前处于 disabled 状态');
+      }
       await locator.fill(text, { timeout });
       await locator.blur?.().catch(() => {});
       const current = await locator.inputValue().catch(() => '');
@@ -177,7 +261,6 @@ export class MicroAppDriver {
     await this.page.keyboard.press('Backspace');
 
     // 2. 按字符特征与沙箱上下文执行输入
-    const hasNonAscii = /[^\x00-\x7F]/.test(text);
     let strategy: FillStrategy;
 
     if (!hasNonAscii) {
@@ -188,8 +271,13 @@ export class MicroAppDriver {
       if (injectedViaIframe) {
         strategy = 'iframe-realm';
       } else {
-        await this.fillViaImeComposition(locator, text);
-        strategy = 'ime-composition';
+        const typedViaCdp = allowCdpKeyboard ? await this.fillViaCdpKeyboard(locator, text) : false;
+        if (typedViaCdp) {
+          strategy = 'cdp-keyboard';
+        } else {
+          await this.fillViaImeComposition(locator, text);
+          strategy = 'ime-composition';
+        }
       }
     }
 
@@ -220,11 +308,12 @@ export class MicroAppDriver {
       (el, arg: { val: string; iframeSel: string }) => {
         const input = el as HTMLInputElement | HTMLTextAreaElement;
         const iframes = Array.from(document.querySelectorAll(arg.iframeSel)) as HTMLIFrameElement[];
-        let targetWin: Window | null = null;
+        let targetWin: (Window & typeof globalThis) | null = null;
         for (const frame of iframes) {
           try {
-            if (frame.contentWindow && frame.contentWindow.Event) {
-              targetWin = frame.contentWindow;
+            const win = frame.contentWindow as (Window & typeof globalThis) | null;
+            if (win && win.Event) {
+              targetWin = win;
               break;
             }
           } catch {
@@ -249,6 +338,43 @@ export class MicroAppDriver {
       },
       { val, iframeSel },
     );
+  }
+
+  /**
+   * 源自 e2e-inc/e2e (`press-character.ts`) 的非 ASCII / 中文 CDP 硬件键盘派发通道：
+   * 通过 Chromium CDP `Input.dispatchKeyEvent` 逐字符发送 `keyDown(text/unmodifiedText)` + `keyUp`，
+   * 触发完整原生浏览器键盘与 Vue v-model 输入事件；无 CDP 能力或回读不一致时返回 false 由调用方降级 IME。
+   */
+  private async fillViaCdpKeyboard(locator: Locator, val: string): Promise<boolean> {
+    const ctx = typeof this.page.context === 'function' ? this.page.context() : null;
+    const newCdp = (ctx as { newCDPSession?: (p: Page) => Promise<{ send: (m: string, p?: Record<string, unknown>) => Promise<unknown>; detach?: () => Promise<void> }> } | null)?.newCDPSession;
+    if (typeof newCdp !== 'function') return false;
+
+    let cdp: { send: (m: string, p?: Record<string, unknown>) => Promise<unknown>; detach?: () => Promise<void> } | null = null;
+    try {
+      await locator.focus?.().catch(() => {});
+      cdp = await newCdp.call(ctx, this.page);
+      for (const ch of Array.from(val)) {
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyDown',
+          text: ch,
+          unmodifiedText: ch,
+          key: ch,
+        });
+        await cdp.send('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: ch,
+        });
+      }
+      const actual = await locator.inputValue().catch(() => '');
+      return actual === val;
+    } catch {
+      return false;
+    } finally {
+      if (cdp && typeof cdp.detach === 'function') {
+        await cdp.detach().catch(() => {});
+      }
+    }
   }
 
   /**
@@ -316,6 +442,7 @@ export class MicroAppDriver {
         : status >= 200 && status < 300
       : false;
 
+    const mayHaveCommitted = !response;
     const result: ClickAndWaitApiResult = {
       matched: Boolean(response),
       ok,
@@ -325,11 +452,14 @@ export class MicroAppDriver {
       clickStrategy: clickRes.strategy,
       response,
       durationMs: Date.now() - t0,
+      mayHaveCommitted,
     };
 
     if (throwOnFailure && !result.matched) {
-      throw new Error(
-        `clickAndWaitApi 未捕获目标接口响应（NO_API 拦截，超时 ${timeout}ms，pattern=${String(urlPattern)}）`,
+      throw new ActionDispatchedError(
+        'ACTION_MAY_HAVE_COMMITTED',
+        `[ACTION_MAY_HAVE_COMMITTED] clickAndWaitApi 未捕获目标接口响应（NO_API 拦截，点击已派发严禁盲目重试防重复提交；超时 ${timeout}ms，pattern=${String(urlPattern)}）`,
+        { retryable: false },
       );
     }
     if (throwOnFailure && !result.ok) {

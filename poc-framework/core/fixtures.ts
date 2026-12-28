@@ -22,8 +22,18 @@ import { HybridSession, PassiveHeaderSniffer, createHybridSession } from './hybr
 import { SeedLedger } from './seed-ledger.ts';
 import { VisualFallbackAdapter } from './visual-fallback.ts';
 import { ElementPlusAdapter } from '../components/element-plus.ts';
+import { FaultInjector } from './fault-injector.ts';
+import { DialogGuard, type ExpectedDialogRule, type RecordedDialogEvent } from './dialog-guard.ts';
+import {
+  collectPageLocatorCandidates,
+  isLocatorRelatedFailure,
+  type LocatorCandidate,
+} from './locator-diagnostics.ts';
+
+export { DialogGuard, type ExpectedDialogRule, type RecordedDialogEvent };
 
 const PAGE_SNIFFER_MAP = new WeakMap<Page, PassiveHeaderSniffer>();
+const PAGE_DIALOG_GUARD_MAP = new WeakMap<Page, DialogGuard>();
 
 export type ApiAuditor = ReturnType<typeof createApiAuditor>;
 
@@ -69,12 +79,56 @@ export interface PocFixtures {
   visual: VisualFallbackAdapter;
   /** 防 NO_API 假绿主文档网络审计器（用例结束自动 dispose） */
   auditor: ApiAuditor;
+  /** 原生浏览器弹窗守卫（未注册 alert/confirm/prompt 立即 dismiss 并硬失败，防静默吞错或卡死） */
+  dialogGuard: DialogGuard;
+  /** 单变量 Playwright page.route() 故障注入与卸载恢复因果校验器 */
+  fault: FaultInjector;
+}
+
+async function attachLocatorCandidatesOnFailure(
+  activePage: Page,
+  testInfo: {
+    status?: string;
+    expectedStatus?: string;
+    error?: { message?: string };
+    annotations: Array<{ type: string; description?: string }>;
+    attach: (name: string, options: { body: string | Buffer; contentType: string }) => Promise<void>;
+  },
+): Promise<LocatorCandidate[]> {
+  if (!testInfo.status || testInfo.status === testInfo.expectedStatus) return [];
+  const errMsg = String(testInfo.error?.message || '');
+  if (!isLocatorRelatedFailure(errMsg)) return [];
+  const res = await collectPageLocatorCandidates(activePage, errMsg, { topK: 5, budgetMs: 3_500 }).catch(() => ({
+    query: '',
+    candidates: [] as LocatorCandidate[],
+  }));
+  if (res.candidates.length > 0) {
+    const compact = res.candidates.map((c) => ({
+      role: c.role,
+      name: c.name,
+      score: c.score,
+      matchReason: c.matchReason,
+      suggestedLocator: c.suggestedLocator,
+      ...(c.frameName ? { frameName: c.frameName } : {}),
+    }));
+    testInfo.annotations.push({
+      type: 'LOCATOR_CANDIDATES',
+      description: JSON.stringify({ query: res.query, candidates: compact }).slice(0, 1800),
+    });
+    await testInfo
+      .attach('locator-candidates.json', {
+        body: Buffer.from(JSON.stringify({ query: res.query, candidates: res.candidates }, null, 2), 'utf8'),
+        contentType: 'application/json',
+      })
+      .catch(() => {});
+  }
+  return res.candidates;
 }
 
 export const test = base.extend<PocFixtures>({
   authRole: ['', { option: true }],
 
-  appPage: async ({ context, page, authRole }, use) => {
+  appPage: async ({ context, page, authRole }, use, testInfo) => {
     const cdpUrl = process.env.DEBUG_CDP || process.env.TEST_CDP_URL || '';
     const baseURL = process.env.APP_BASE_URL || process.env.TEST_BASE_URL || '';
 
@@ -90,13 +144,34 @@ export const test = base.extend<PocFixtures>({
       const sniffer = new PassiveHeaderSniffer(activePage);
       sniffer.start();
       PAGE_SNIFFER_MAP.set(activePage, sniffer);
+      const dialogGuard = new DialogGuard(activePage);
+      PAGE_DIALOG_GUARD_MAP.set(activePage, dialogGuard);
       await installToastRecorder(activePage).catch(() => {});
+      let unhandledDialogErr: Error | null = null;
       try {
         await use(activePage);
       } finally {
+        await attachLocatorCandidatesOnFailure(activePage, testInfo);
+        const unhandled = dialogGuard.getUnhandledDialogs();
+        if (unhandled.length > 0) {
+          testInfo.annotations.push({
+            type: 'UNHANDLED_DIALOG',
+            description: unhandled.map((u) => `[${u.type}] ${u.message}`).join(' | ').slice(0, 500),
+          });
+          if (testInfo.status === testInfo.expectedStatus) {
+            try {
+              dialogGuard.assertNoUnhandled();
+            } catch (e) {
+              unhandledDialogErr = e instanceof Error ? e : new Error(String(e));
+            }
+          }
+        }
+        dialogGuard.dispose();
+        PAGE_DIALOG_GUARD_MAP.delete(activePage);
         sniffer.stop();
         PAGE_SNIFFER_MAP.delete(activePage);
       }
+      if (unhandledDialogErr) throw unhandledDialogErr;
       // 接管模式严禁关闭用户日常 Chrome 实例，仅释放控制权
       return;
     }
@@ -105,6 +180,8 @@ export const test = base.extend<PocFixtures>({
     const sniffer = new PassiveHeaderSniffer(page);
     sniffer.start();
     PAGE_SNIFFER_MAP.set(page, sniffer);
+    const dialogGuard = new DialogGuard(page);
+    PAGE_DIALOG_GUARD_MAP.set(page, dialogGuard);
 
     await installGuideBlocker(context);
     await installToastRecorder(page);
@@ -116,6 +193,7 @@ export const test = base.extend<PocFixtures>({
         (process.env.APP_PASS || process.env.TEST_PASSWORD),
     );
 
+    let unhandledDialogErr: Error | null = null;
     try {
       if (baseURL && (hasAuth || hasCreds)) {
         const loginRes = await ensureAppLoggedIn(context, page, {
@@ -134,9 +212,27 @@ export const test = base.extend<PocFixtures>({
 
       await use(page);
     } finally {
+      await attachLocatorCandidatesOnFailure(page, testInfo);
+      const unhandled = dialogGuard.getUnhandledDialogs();
+      if (unhandled.length > 0) {
+        testInfo.annotations.push({
+          type: 'UNHANDLED_DIALOG',
+          description: unhandled.map((u) => `[${u.type}] ${u.message}`).join(' | ').slice(0, 500),
+        });
+        if (testInfo.status === testInfo.expectedStatus) {
+          try {
+            dialogGuard.assertNoUnhandled();
+          } catch (e) {
+            unhandledDialogErr = e instanceof Error ? e : new Error(String(e));
+          }
+        }
+      }
+      dialogGuard.dispose();
+      PAGE_DIALOG_GUARD_MAP.delete(page);
       sniffer.stop();
       PAGE_SNIFFER_MAP.delete(page);
     }
+    if (unhandledDialogErr) throw unhandledDialogErr;
   },
 
   driver: async ({ appPage }, use) => {
@@ -203,6 +299,24 @@ export const test = base.extend<PocFixtures>({
     } finally {
       auditor.dispose();
     }
+  },
+
+  dialogGuard: async ({ appPage }, use) => {
+    const existing = PAGE_DIALOG_GUARD_MAP.get(appPage);
+    if (existing) {
+      await use(existing);
+      return;
+    }
+    const guard = new DialogGuard(appPage);
+    try {
+      await use(guard);
+    } finally {
+      guard.dispose();
+    }
+  },
+
+  fault: async ({ appPage }, use) => {
+    await use(new FaultInjector(appPage));
   },
 });
 

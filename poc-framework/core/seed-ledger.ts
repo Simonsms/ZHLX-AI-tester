@@ -311,3 +311,253 @@ export function extractApiStepsFromHar(
   }
   return results;
 }
+
+/** P2 #6（源自 xsoway/auto-api-test-harness: scenario/capture.py）：HAR 噪声值过滤 + 业务同义词三态关联门禁 */
+export const HAR_NOISE_VALUES = new Set([
+  '',
+  '0',
+  '1',
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'ok',
+  'success',
+  '200',
+  'yes',
+  'no',
+  'none',
+]);
+
+export const HAR_SEMANTIC_SYNONYM_GROUPS: string[][] = [
+  ['tenantid', 'orgid', 'companyid', 'corpid', 'deptid'],
+  ['orderid', 'billid', 'docid', 'recordid', 'inboundid', 'outboundid', 'receiptid'],
+  ['warehouseid', 'storeid', 'depotid', 'storageid'],
+  ['userid', 'ownerid', 'creatorid', 'operatorid', 'applicantid', 'buyerid'],
+  ['projectid', 'projid', 'workspaceid', 'programid'],
+  ['itemid', 'materialid', 'goodsid', 'productid', 'skuid'],
+  ['code', 'billcode', 'ordercode', 'billno', 'orderno', 'docno'],
+];
+
+export type HarCorrelationMatchType = 'exact' | 'semantic' | 'failed';
+export type HarCorrelationGateStatus = 'green' | 'amber' | 'red';
+
+export interface HarCorrelationLink {
+  consumerStepIndex: number;
+  consumerEndpoint: string;
+  consumerKey: string;
+  value: string;
+  matchType: HarCorrelationMatchType;
+  producerStepIndex?: number;
+  producerEndpoint?: string;
+  producerPath?: string;
+}
+
+export interface HarCorrelationReport {
+  totalReferences: number;
+  exactCount: number;
+  semanticCount: number;
+  failedCount: number;
+  correlationRate: number;
+  gateStatus: HarCorrelationGateStatus;
+  links: HarCorrelationLink[];
+}
+
+function normalizeFieldKey(key: string): string {
+  return String(key || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function areKeysSemanticSynonyms(k1: string, k2: string): boolean {
+  const a = normalizeFieldKey(k1);
+  const b = normalizeFieldKey(k2);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  for (const group of HAR_SEMANTIC_SYNONYM_GROUPS) {
+    if (group.includes(a) && group.includes(b)) return true;
+  }
+  return false;
+}
+
+function isCandidateReferenceKey(key: string): boolean {
+  const norm = normalizeFieldKey(key);
+  if (/(?:id|code|no|key|uuid)$/.test(norm)) return true;
+  for (const group of HAR_SEMANTIC_SYNONYM_GROUPS) {
+    if (group.includes(norm)) return true;
+  }
+  return false;
+}
+
+function flattenJsonPrimitives(
+  obj: unknown,
+  prefix = '',
+  out: Array<{ key: string; path: string; value: string }> = [],
+  depth = 0,
+): Array<{ key: string; path: string; value: string }> {
+  if (depth > 5 || obj === null || obj === undefined) return out;
+  if (Array.isArray(obj)) {
+    obj.slice(0, 10).forEach((item, idx) => flattenJsonPrimitives(item, `${prefix}[${idx}]`, out, depth + 1));
+    return out;
+  }
+  if (typeof obj === 'object') {
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      const nextPath = prefix ? `${prefix}.${k}` : k;
+      if (v === null || v === undefined) continue;
+      if (typeof v === 'object') {
+        flattenJsonPrimitives(v, nextPath, out, depth + 1);
+      } else {
+        const val = String(v).trim();
+        if (!HAR_NOISE_VALUES.has(val.toLowerCase())) {
+          out.push({ key: k, path: nextPath, value: val });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 分析多步 HAR 录制样本中的上下游业务 ID 关联质量：
+ *   - 过滤空值/0/1/true/false/ok 等高频噪声；
+ *   - 先做同键精确关联（exact），再做企业业务同义词组语义关联（semantic），未命中标 failed；
+ *   - 输出三态门禁灯号：>=80% green（自动编排） / 50%~80% amber（抽检） / <50% red（阻断）。
+ */
+export function analyzeHarCorrelations(
+  harObject: {
+    log?: {
+      entries?: Array<{
+        request?: { method?: string; url?: string; postData?: { text?: string } };
+        response?: { status?: number; content?: { text?: string } };
+      }>;
+    };
+  },
+  urlFilter: RegExp = /\/api\//i,
+): HarCorrelationReport {
+  const entries = (harObject?.log?.entries || []).filter((e) => e?.request?.url && urlFilter.test(e.request.url));
+  const producedPool: Array<{ stepIndex: number; endpoint: string; key: string; path: string; value: string }> = [];
+  const links: HarCorrelationLink[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const reqUrl = entry.request?.url || '';
+    const endpoint = toPathnameWithQuery(reqUrl);
+
+    // 1) 从当前请求的 query 参数与 JSON body 中识别需要关联的业务 ID/Code 参数（仅从第 2 步起或池已有数据时校验）
+    if (i > 0) {
+      const reqRefs: Array<{ key: string; value: string }> = [];
+      try {
+        const u = new URL(reqUrl);
+        for (const [k, v] of u.searchParams.entries()) {
+          const cleanV = v.trim();
+          if (isCandidateReferenceKey(k) && !HAR_NOISE_VALUES.has(cleanV.toLowerCase())) {
+            reqRefs.push({ key: k, value: cleanV });
+          }
+        }
+      } catch {
+        // ignore relative url
+      }
+
+      const rawReqBody = entry.request?.postData?.text || '';
+      if (rawReqBody.trim()) {
+        try {
+          const parsedReq = JSON.parse(rawReqBody);
+          for (const item of flattenJsonPrimitives(parsedReq)) {
+            if (isCandidateReferenceKey(item.key)) {
+              reqRefs.push({ key: item.key, value: item.value });
+            }
+          }
+        } catch {
+          // ignore non-json body
+        }
+      }
+
+      for (const ref of reqRefs) {
+        const exactHit = [...producedPool]
+          .reverse()
+          .find((p) => p.value === ref.value && normalizeFieldKey(p.key) === normalizeFieldKey(ref.key));
+        if (exactHit) {
+          links.push({
+            consumerStepIndex: i,
+            consumerEndpoint: endpoint,
+            consumerKey: ref.key,
+            value: ref.value,
+            matchType: 'exact',
+            producerStepIndex: exactHit.stepIndex,
+            producerEndpoint: exactHit.endpoint,
+            producerPath: exactHit.path,
+          });
+          continue;
+        }
+
+        const semanticHit = [...producedPool]
+          .reverse()
+          .find(
+            (p) =>
+              p.value === ref.value &&
+              (areKeysSemanticSynonyms(p.key, ref.key) ||
+                (ref.value.length >= 6 && isCandidateReferenceKey(p.key))),
+          );
+        if (semanticHit) {
+          links.push({
+            consumerStepIndex: i,
+            consumerEndpoint: endpoint,
+            consumerKey: ref.key,
+            value: ref.value,
+            matchType: 'semantic',
+            producerStepIndex: semanticHit.stepIndex,
+            producerEndpoint: semanticHit.endpoint,
+            producerPath: semanticHit.path,
+          });
+          continue;
+        }
+
+        links.push({
+          consumerStepIndex: i,
+          consumerEndpoint: endpoint,
+          consumerKey: ref.key,
+          value: ref.value,
+          matchType: 'failed',
+        });
+      }
+    }
+
+    // 2) 将本步响应 JSON 中的非噪声值纳入上游输出池，供后续步骤关联
+    const rawResp = entry.response?.content?.text || '';
+    if (rawResp.trim()) {
+      try {
+        const parsedResp = JSON.parse(rawResp);
+        for (const item of flattenJsonPrimitives(parsedResp)) {
+          producedPool.push({
+            stepIndex: i,
+            endpoint,
+            key: item.key,
+            path: item.path,
+            value: item.value,
+          });
+        }
+      } catch {
+        // ignore non-json response
+      }
+    }
+  }
+
+  const totalReferences = links.length;
+  const exactCount = links.filter((l) => l.matchType === 'exact').length;
+  const semanticCount = links.filter((l) => l.matchType === 'semantic').length;
+  const failedCount = links.filter((l) => l.matchType === 'failed').length;
+  const correlationRate =
+    totalReferences === 0 ? 1 : Number(((exactCount + semanticCount) / totalReferences).toFixed(4));
+  const gateStatus: HarCorrelationGateStatus =
+    correlationRate >= 0.8 ? 'green' : correlationRate >= 0.5 ? 'amber' : 'red';
+
+  return {
+    totalReferences,
+    exactCount,
+    semanticCount,
+    failedCount,
+    correlationRate,
+    gateStatus,
+    links,
+  };
+}

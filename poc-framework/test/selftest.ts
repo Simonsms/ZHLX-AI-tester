@@ -8,7 +8,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MicroAppDriver } from '../core/micro-app-driver.ts';
+import {
+  MicroAppDriver,
+  ActionDispatchedError,
+  isActionMayHaveCommittedError,
+} from '../core/micro-app-driver.ts';
+import {
+  levenshteinDistance,
+  extractFailedTargetQuery,
+  rankLocatorCandidates,
+  isLocatorRelatedFailure,
+} from '../core/locator-diagnostics.ts';
+import { DialogGuard } from '../core/dialog-guard.ts';
+import {
+  FaultInjector,
+  FaultRuleValidationError,
+  validateSingleVariableFaultRule,
+  applyJsonFaultMutation,
+} from '../core/fault-injector.ts';
 import {
   HybridSession,
   PassiveHeaderSniffer,
@@ -21,6 +38,7 @@ import {
   SeedLedger,
   parseCurlToSeedSpec,
   extractApiStepsFromHar,
+  analyzeHarCorrelations,
 } from '../core/seed-ledger.ts';
 import { VisualFallbackAdapter } from '../core/visual-fallback.ts';
 import {
@@ -33,6 +51,7 @@ import {
   ElementPlusAdapter,
   buildSelectCandidates,
   buildStandaloneInputByLabelLocator,
+  buildCheckboxOrRadioCandidates,
   isPageOrFrame,
   relativeRoot,
 } from '../components/element-plus.ts';
@@ -1263,6 +1282,324 @@ await runTest('TimingPanelReporter: 6 阶段归类 + 父子步骤不重复计费
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+await runTest('MicroAppDriver (A1/P0-#2/P0-#3): 长纯 ASCII 直注提速 + ACTION_MAY_HAVE_COMMITTED + 非 ASCII CDP 键入', async () => {
+  // 1) A1：>64 字符纯 ASCII 优先走 locator.fill() 一次注入并回读校验，绝不走慢速 pressSequentially
+  let fillUsed = false;
+  let seqUsed = false;
+  let stored = '';
+  const longAscii = 'A'.repeat(128);
+  const driverA1 = new MicroAppDriver({
+    keyboard: { press: async () => {} },
+    evaluate: async () => false,
+    waitForTimeout: async () => {},
+  } as any);
+  const fastLoc: any = {
+    waitFor: async () => {},
+    isDisabled: async () => false,
+    fill: async (txt: string) => {
+      fillUsed = true;
+      stored = txt;
+    },
+    pressSequentially: async (txt: string) => {
+      seqUsed = true;
+      stored = txt;
+    },
+    blur: async () => {},
+    inputValue: async () => stored,
+  };
+  const rLong = await driverA1.safeFill(fastLoc, longAscii);
+  assert.equal(rLong.strategy, 'native-fill');
+  assert.equal(fillUsed, true);
+  assert.equal(seqUsed, false);
+
+  // 2) P0-#2：safeClick 派发后若发生上下文销毁（Execution context was destroyed），立即抛 ACTION_MAY_HAVE_COMMITTED 且禁止坐标重试
+  let mouseCalled = false;
+  const driverCommit = new MicroAppDriver({
+    evaluate: async () => false,
+    waitForTimeout: async () => {},
+    mouse: { click: async () => { mouseCalled = true; } },
+  } as any);
+  await assert.rejects(
+    () =>
+      driverCommit.safeClick({
+        waitFor: async () => {},
+        isDisabled: async () => false,
+        evaluate: async () => {},
+        click: async () => {
+          throw new Error('Execution context was destroyed, most likely because of a navigation');
+        },
+      } as any),
+    (err: unknown) => err instanceof ActionDispatchedError && err.code === 'ACTION_MAY_HAVE_COMMITTED' && err.retryable === false,
+  );
+  assert.equal(mouseCalled, false, 'ACTION_MAY_HAVE_COMMITTED 严禁降级坐标重试防重复提交');
+  assert.equal(isActionMayHaveCommittedError(new Error('ACTION_MAY_HAVE_COMMITTED')), true);
+
+  // 3) P0-#3：无隐藏 iframe 时，中文优先走 CDP Input.dispatchKeyEvent 硬件键盘通道
+  let cdpBuffer = '';
+  let cdpDetached = false;
+  const cdpEvents: string[] = [];
+  const driverCdp = new MicroAppDriver({
+    keyboard: { press: async () => {} },
+    evaluate: async () => false,
+    waitForTimeout: async () => {},
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async (method: string, params?: Record<string, unknown>) => {
+          cdpEvents.push(`${method}:${params?.type || ''}`);
+          if (method === 'Input.dispatchKeyEvent' && params?.type === 'keyDown' && params?.text) {
+            cdpBuffer += String(params.text);
+          }
+        },
+        detach: async () => { cdpDetached = true; },
+      }),
+    }),
+  } as any);
+  const cdpLoc: any = {
+    waitFor: async () => {},
+    isDisabled: async () => false,
+    click: async () => {},
+    focus: async () => {},
+    evaluate: async (_fn: any, arg: any) => (arg && typeof arg === 'object' && 'iframeSel' in arg ? false : undefined),
+    blur: async () => {},
+    inputValue: async () => cdpBuffer,
+  };
+  const rCdp = await driverCdp.safeFill(cdpLoc, '中文键盘');
+  assert.equal(rCdp.strategy, 'cdp-keyboard');
+  assert.equal(rCdp.value, '中文键盘');
+  assert.equal(cdpDetached, true);
+  assert.ok(cdpEvents.includes('Input.dispatchKeyEvent:keyDown'));
+});
+
+await runTest('LocatorDiagnostics (P0-#1): 失败目标提取 + Levenshtein Top-5 近邻候选打分', () => {
+  assert.equal(levenshteinDistance('查询', '查询'), 0);
+  assert.equal(levenshteinDistance('submit', 'subm1t'), 1);
+  assert.equal(isLocatorRelatedFailure('Timeout 10000ms exceeded waiting for locator'), true);
+  assert.equal(isLocatorRelatedFailure('HTTP 500 Internal Server Error'), false);
+  assert.equal(extractFailedTargetQuery('ElementPlusAdapter 未找到可见容器 (label="仓库名称")'), '仓库名称');
+  assert.equal(extractFailedTargetQuery('getByRole("button", { name: "新建入库单" }) Timeout'), '新建入库单');
+
+  const top5 = rankLocatorCandidates(
+    '新建入库单',
+    [
+      { role: 'button', tag: 'button', name: '新增入库单' },
+      { role: 'button', tag: 'button', name: '入库单查询' },
+      { role: 'button', tag: 'button', name: '导出列表' },
+      { role: 'button', tag: 'button', name: '重置' },
+      { role: 'textbox', tag: 'input', name: '入库单号', label: '入库单号' },
+      { role: 'button', tag: 'button', name: '新建计划' },
+    ],
+    5,
+  );
+  assert.ok(top5.length >= 2 && top5.length <= 5);
+  assert.equal(top5[0].name, '新增入库单');
+  assert.ok(top5[0].suggestedLocator.includes("getByRole('button'"));
+});
+
+await runTest('DialogGuard (P0-#2): 声明原生弹窗按规处理 + 未声明弹窗自动 dismiss 并硬失败', async () => {
+  const listeners: Array<(d: any) => void> = [];
+  const fakePage: any = {
+    on: (ev: string, fn: (d: any) => void) => {
+      if (ev === 'dialog') listeners.push(fn);
+    },
+    off: (ev: string, fn: (d: any) => void) => {
+      if (ev === 'dialog') {
+        const idx = listeners.indexOf(fn);
+        if (idx >= 0) listeners.splice(idx, 1);
+      }
+    },
+  };
+  const guard = new DialogGuard(fakePage);
+  guard.expectDialog({ type: 'confirm', messageRe: /确认暂存/, action: 'accept' });
+
+  let accepted = false;
+  let dismissed = false;
+  listeners[0]({
+    type: () => 'confirm',
+    message: () => '确认暂存草稿？',
+    accept: async () => { accepted = true; },
+    dismiss: async () => {},
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(accepted, true);
+  assert.equal(guard.getUnhandledDialogs().length, 0);
+  guard.assertNoUnhandled();
+
+  // 触发未声明的意外 alert：自动 dismiss 防止页面死锁，并触发硬失败
+  listeners[0]({
+    type: () => 'alert',
+    message: () => '未预期系统错误弹窗',
+    accept: async () => {},
+    dismiss: async () => { dismissed = true; },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(dismissed, true);
+  assert.equal(guard.getUnhandledDialogs().length, 1);
+  assert.throws(() => guard.assertNoUnhandled(), /UNHANDLED_DIALOG/);
+  guard.dispose();
+  assert.equal(listeners.length, 0);
+});
+
+await runTest('ElementPlusAdapter (P0-#3): 隐藏 Checkbox/Radio 替身点击 + 状态真翻转轮询 + 未翻转拦截', async () => {
+  const mkMockScope = (state: { checked: boolean; flipOnClick: boolean; disabled?: boolean; hiddenInput?: boolean }) => {
+    const clicked: string[] = [];
+    const inputLoc: any = {
+      isChecked: async () => state.checked,
+      isDisabled: async () => Boolean(state.disabled),
+      isVisible: async () => !state.hiddenInput,
+      evaluate: async () => Boolean(state.hiddenInput),
+      waitFor: async () => {},
+      click: async () => {
+        clicked.push('native-input');
+        if (state.flipOnClick) state.checked = !state.checked;
+      },
+    };
+    const wrapperLoc: any = {
+      isVisible: async () => true,
+      isDisabled: async () => Boolean(state.disabled),
+      waitFor: async () => {},
+      evaluate: async () => false,
+      click: async () => {
+        clicked.push('label-stand-in');
+        if (state.flipOnClick) state.checked = !state.checked;
+      },
+      locator: () => ({ first: () => inputLoc }),
+    };
+    const scope: any = {
+      locator: () => ({ first: () => wrapperLoc }),
+    };
+    return { scope, clicked };
+  };
+
+  const mockPage: any = { evaluate: async () => false, waitForTimeout: async () => {} };
+  const ep = new ElementPlusAdapter(mockPage);
+
+  // 1) 原生 input 隐藏 -> 自动切换替身 label 点击并验证状态真翻转
+  const c1 = mkMockScope({ checked: false, flipOnClick: true, hiddenInput: true });
+  assert.ok(buildCheckboxOrRadioCandidates(c1.scope, '启用校验').length >= 2);
+  const res1 = await ep.setCheckboxOrRadio(c1.scope, '启用校验', true, { verifyTimeoutMs: 500 });
+  assert.equal(res1.checked, true);
+  assert.equal(res1.changed, true);
+  assert.equal(res1.usedStandIn, true);
+  assert.equal(res1.via, 'label-stand-in');
+  assert.deepEqual(c1.clicked, ['label-stand-in']);
+
+  // 2) 点击后状态未翻转 -> 必报错防假绿
+  const c2 = mkMockScope({ checked: false, flipOnClick: false, hiddenInput: true });
+  await assert.rejects(
+    () => ep.setCheckboxOrRadio(c2.scope, '假点无效项', true, { verifyTimeoutMs: 400 }),
+    /状态未翻转/,
+  );
+
+  // 3) disabled 控件 -> 直接拒绝点击
+  const c3 = mkMockScope({ checked: false, flipOnClick: true, disabled: true, hiddenInput: true });
+  await assert.rejects(() => ep.setCheckboxOrRadio(c3.scope, '禁用项', true), /disabled/);
+});
+
+await runTest('SeedLedger & FaultInjector (P2-#6): HAR 三态同义词关联门禁 + 单变量故障注入与卸载恢复', async () => {
+  // 1) HAR 噪声过滤 + exact/semantic 同义词关联门禁
+  const harSample = {
+    log: {
+      entries: [
+        {
+          request: { method: 'POST', url: 'http://example.local/api/demo/create' },
+          response: {
+            status: 200,
+            content: {
+              text: JSON.stringify({
+                code: 0,
+                ok: true,
+                data: {
+                  orderId: 'ORD_998877',
+                  warehouseId: 'WH_1024',
+                  tenantId: 'TEN_001',
+                },
+              }),
+            },
+          },
+        },
+        {
+          request: {
+            method: 'POST',
+            url: 'http://example.local/api/demo/detail?orgId=TEN_001',
+            postData: {
+              text: JSON.stringify({
+                orderId: 'ORD_998877', // exact
+                storeId: 'WH_1024', // semantic (warehouseId <-> storeId)
+                ok: '1', // noise ignored
+              }),
+            },
+          },
+          response: { status: 200, content: { text: '{"code":0}' } },
+        },
+      ],
+    },
+  };
+  const corr = analyzeHarCorrelations(harSample);
+  assert.equal(corr.totalReferences, 3);
+  assert.equal(corr.exactCount, 1);
+  assert.equal(corr.semanticCount, 2);
+  assert.equal(corr.failedCount, 0);
+  assert.equal(corr.gateStatus, 'green');
+
+  // 2) FaultInjector 单变量强校验（0 个或 >=2 个维度必拒）
+  assert.throws(
+    () => validateSingleVariableFaultRule({ urlPattern: '/api/demo' }),
+    FaultRuleValidationError,
+  );
+  assert.throws(
+    () =>
+      validateSingleVariableFaultRule({
+        urlPattern: '/api/demo',
+        statusCode: 500,
+        emptyListPath: 'data.records',
+      }),
+    FaultRuleValidationError,
+  );
+
+  // 3) 纯函数变异：emptyListPath / dropField / businessCode
+  const emptyMut = applyJsonFaultMutation(
+    { code: 200, data: { total: 5, records: [{ id: 1 }] } },
+    { urlPattern: '/api/demo/page', emptyListPath: 'data.records' },
+  );
+  assert.deepEqual((emptyMut.body as any).data.records, []);
+  assert.equal((emptyMut.body as any).data.total, 0);
+
+  const dropMut = applyJsonFaultMutation(
+    { code: 200, data: { id: 1, title: 'A' } },
+    { urlPattern: '/api/demo/detail', dropField: 'data.title' },
+  );
+  assert.equal('title' in (dropMut.body as any).data, false);
+
+  // 4) withFault 挂载与 finally 自动 unroute + verifyRecovery 因果验证
+  let routedHandler: any = null;
+  let unroutedCount = 0;
+  let fulfilledPayload: any = null;
+  const mockRoutePage: any = {
+    route: async (_pat: any, h: any) => { routedHandler = h; },
+    unroute: async () => { unroutedCount += 1; routedHandler = null; },
+  };
+  const injector = new FaultInjector(mockRoutePage);
+  const faultRes = await injector.withFault(
+    { urlPattern: '/api/demo/save', statusCode: 503 },
+    async () => {
+      await routedHandler({
+        request: () => ({ method: () => 'POST' }),
+        continue: async () => {},
+        fulfill: async (arg: any) => { fulfilledPayload = arg; },
+      });
+      return 'observed-503';
+    },
+  );
+  assert.equal(faultRes.value, 'observed-503');
+  assert.equal(faultRes.hitCount, 1);
+  assert.equal(faultRes.mutationKind, 'statusCode');
+  assert.equal(fulfilledPayload.status, 503);
+  assert.equal(unroutedCount, 1);
+
+  const rec = await injector.verifyRecovery(async () => ({ ok: true, detail: '200 OK' }));
+  assert.equal(rec.recovered, true);
 });
 
 await runTest('security: poc-framework 全目录高危凭据与内部业务标识脱敏扫描（对齐 .gitignore 跳过运行期产物）', () => {

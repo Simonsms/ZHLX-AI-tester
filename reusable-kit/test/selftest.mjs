@@ -33,6 +33,8 @@ import {
   readFieldValidationError,
   clickToolbarOrMoreAction,
   GUIDE_OVERLAY_SELECTORS,
+  dismissDriverGuide,
+  navigateToModuleRoute,
   createApiAuditor,
   waitForListReady,
   filterSnapshotNoise,
@@ -834,6 +836,50 @@ try {
     assert.equal(fallbackRes.mode, 'fresh-login-saved');
     const refreshed = loadDualAuthState(authFile);
     assert.equal(refreshed.sessionStorage['demo:token'], 'fresh-session-token');
+  });
+
+  await runTest('web-e2e-helper (A2/A3 提速): dismissDriverGuide O(1) 无遮罩短路 + navigateToModuleRoute readyButtonRe 放行', async () => {
+    // 1) A2：无引导遮罩时仅执行 1 次 O(1) querySelector 探测即返回，彻底跳过全文档扫描
+    let evalCalls = 0;
+    const cleanPage = {
+      evaluate: async () => {
+        evalCalls += 1;
+        return false;
+      },
+    };
+    const rClean = await dismissDriverGuide(cleanPage);
+    assert.deepEqual(rClean, { closed: '', removed: 0 });
+    assert.equal(evalCalls, 1, '无引导遮罩时应 O(1) 短路，仅触发 1 次 evaluate');
+
+    // 2) A3：navigateToModuleRoute 命中 readyButtonRe 立即放行，不触发固定 waitForTimeout 死等
+    let sleptMs = 0;
+    let navUrl = '';
+    const fastNavPage = {
+      goto: async (u) => { navUrl = u; },
+      url: () => navUrl,
+      waitForTimeout: async (ms) => { sleptMs += ms; },
+      evaluate: async () => false,
+      getByRole: (_role, { name }) => ({
+        first: () => ({
+          waitFor: async () => {
+            assert.ok(name instanceof RegExp && name.test('查询'));
+          },
+        }),
+      }),
+    };
+    await navigateToModuleRoute(fastNavPage, 'http://example.local', '/list', { readyButtonRe: /查\s*询/ });
+    assert.equal(sleptMs, 0, '命中 readyButtonRe 后不应再执行固定 waitForTimeout');
+
+    // 3) A3：未传 readyButtonRe 时默认 settleMs 已压降至 300ms（不再是 1500ms）
+    let defaultSleepMs = 0;
+    const defaultNavPage = {
+      goto: async (u) => { navUrl = u; },
+      url: () => navUrl,
+      waitForTimeout: async (ms) => { defaultSleepMs += ms; },
+      evaluate: async () => false,
+    };
+    await navigateToModuleRoute(defaultNavPage, 'http://example.local', '/list');
+    assert.equal(defaultSleepMs, 300);
   });
 
   await runTest('security: 全目录高危凭据与内部业务标识脱敏红线扫描', () => {

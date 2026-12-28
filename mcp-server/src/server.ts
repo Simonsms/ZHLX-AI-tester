@@ -21,6 +21,7 @@ import { diagnoseTestPerf } from './perf-diagnoser.ts';
 import { HybridQaRagEngine } from './qa-rag.ts';
 import { AuthLoginRunner, type AuthLoginExecutor } from './auth-login-runner.ts';
 import { createWebShellHandlers } from './web-shell.ts';
+import { FailureClusterStore } from './failure-cluster.ts';
 
 export interface CreateTestMcpServerOptions {
   workspaceRoot: string;
@@ -63,12 +64,14 @@ export function createTestMcpServer(options: CreateTestMcpServerOptions) {
   const engine = new McpProtocolEngine(
     {
       name: 'zhlx-test-mcp-server',
-      version: '1.3.0',
+      version: '1.3.1',
       instructions:
         '企业微前端纯内网业务级测试 MCP 服务（ADR-06/07/09/10）。调用异步任务后请使用 get_test_job_result(wait_seconds=20) 长轮询，严禁高频短轮询；失败归因默认只读，严禁篡改业务断言。',
     },
     audit,
   );
+
+  const clusterStore = new FailureClusterStore(path.join(runtimeDir, 'failure-clusters.json'));
 
   const jobManager = new TestJobManager({
     workspaceRoot,
@@ -77,6 +80,7 @@ export function createTestMcpServer(options: CreateTestMcpServerOptions) {
     envRegistry: options.envRegistry,
     envObj,
     executor: options.executor,
+    clusterStore,
     onJobEvent: (event, payload) => {
       engine.broadcastNotification(`notifications/zhlx.${event}`, payload);
     },
@@ -86,6 +90,7 @@ export function createTestMcpServer(options: CreateTestMcpServerOptions) {
     workspaceRoot,
     envObj,
     llmClassifier: options.llmClassifier,
+    clusterStore,
     fetchImpl: options.fetchImpl,
   });
 
@@ -185,6 +190,10 @@ export function createTestMcpServer(options: CreateTestMcpServerOptions) {
           job_id: j.jobId,
           status: j.status,
           verdict: j.verdict ?? null,
+          snapshot_id: j.snapshotId ?? null,
+          commit_sha: j.commitSha ?? null,
+          receipt_status: j.receiptStatus ?? 'VALID',
+          receipt_reasons: j.receiptReasons ?? [],
           waited_ms: res.waitedMs,
           status_changed: res.statusChanged,
           progress: {
@@ -362,6 +371,10 @@ export function createTestMcpServer(options: CreateTestMcpServerOptions) {
           plan_markdown: res.planMarkdown,
           proposed_diff: res.proposedDiff ?? null,
           evidence_summary: res.evidenceSummary,
+          locator_candidates: res.locatorCandidates ?? [],
+          persistent_failure_skipped: Boolean(res.persistentFailureSkipped),
+          cluster_state: res.clusterState ?? null,
+          snapshot_id: res.snapshotId ?? null,
         },
         res.planMarkdown,
       );
@@ -488,6 +501,7 @@ export function createTestMcpServer(options: CreateTestMcpServerOptions) {
     jobManager,
     ragEngine,
     authLoginRunner,
+    clusterStore,
     audit,
     envObj,
     fetchImpl: options.fetchImpl,
@@ -497,6 +511,7 @@ export function createTestMcpServer(options: CreateTestMcpServerOptions) {
     engine,
     jobManager,
     triageEngine,
+    clusterStore,
     ragEngine,
     authLoginRunner,
     audit,

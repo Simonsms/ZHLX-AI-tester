@@ -70,6 +70,16 @@ export interface JsonRpcResponse {
   };
 }
 
+/** 失败定位器 Top-5 编辑距离近邻候选摘要 */
+export interface LocatorCandidateSummary {
+  role: string;
+  name: string;
+  score: number;
+  matchReason: string;
+  suggestedLocator: string;
+  frameName?: string;
+}
+
 /** 单个用例结果摘要（从 Playwright JSON 报告或执行器提取） */
 export interface TestCaseSummary {
   caseId: string;
@@ -83,6 +93,7 @@ export interface TestCaseSummary {
   warnFallback: boolean;
   errorMessage?: string;
   errorStack?: string;
+  locatorCandidates?: LocatorCandidateSummary[];
   annotations: Array<{ type: string; description?: string }>;
   attachments: Array<{ name: string; contentType: string; path?: string }>;
 }
@@ -92,6 +103,56 @@ export interface JobDurationBreakdown {
   executionMs: number;
   totalMs: number;
   slowestCases: Array<{ title: string; durationMs: number; status: string }>;
+}
+
+/** 验真回执校验状态（源自 auto-api-test-harness receipt.py） */
+export type ReceiptStatus = 'VALID' | 'STALE' | 'UNVERIFIED' | 'NEEDS_HUMAN_REVIEW';
+
+export interface ReceiptValidationResult {
+  status: ReceiptStatus;
+  stale: boolean;
+  reasons: string[];
+}
+
+/** 失败簇指纹状态机 5 态 */
+export type FailureClusterState = 'active' | 'flaky_watch' | 'quarantined' | 'recovered' | 'resolved';
+
+export interface FailureClusterEntry {
+  fingerprint: string;
+  specFile: string;
+  caseTitle: string;
+  verdict: FourStateVerdict;
+  errorSig: string;
+  state: FailureClusterState;
+  occurrences: number;
+  consecutiveFailures: number;
+  consecutivePasses: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastJobId: string;
+}
+
+/** 快照锁定自包含失败包（严禁跨 snapshotId 拼接上下文） */
+export interface FailureBundle {
+  snapshotId: string;
+  jobId: string;
+  caseId: string;
+  caseTitle: string;
+  specFile: string;
+  commitSha: string;
+  endedAt: string;
+  status: TestCaseSummary['status'];
+  verdict: FourStateVerdict;
+  noApi: boolean;
+  errorMessage: string;
+  errorStack?: string;
+  locatorCandidates?: LocatorCandidateSummary[];
+  recentXhr: Array<{ method?: string; url: string; status: number; bodySummary?: string }>;
+  adjacentCases: {
+    previous?: { caseId: string; title: string; status: string };
+    next?: { caseId: string; title: string; status: string };
+  };
+  evidencePaths: string[];
 }
 
 export interface TestJobRecord {
@@ -108,6 +169,15 @@ export interface TestJobRecord {
   authRole: string;
   cdpUrl: string;
   autoDataPrefix: string;
+  /** 单次运行不可变快照 ID，用于锁定 FailureBundle 防止跨次运行拼凑证据 */
+  snapshotId?: string;
+  /** 任务启动时代码仓库 Git Commit SHA（非 Git 目录为 unknown） */
+  commitSha?: string;
+  /** 验真回执校验状态（VALID / STALE / UNVERIFIED / NEEDS_HUMAN_REVIEW） */
+  receiptStatus?: ReceiptStatus;
+  receiptReasons?: string[];
+  /** 失败用例落盘的自包含 failure-bundle JSON 路径映射（caseId -> path） */
+  failureBundlePaths?: Record<string, string>;
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
@@ -193,6 +263,13 @@ export interface TriageFailureResult {
   planMarkdown: string;
   proposedDiff?: string;
   evidenceSummary: string[];
+  /** 定位失败时自动提取的 Top-5 相似页面控件候选（源自 LOCATOR_CANDIDATES 注解或附件） */
+  locatorCandidates?: LocatorCandidateSummary[];
+  /** 是否因连续 >=3 次从未 PASS 的持久失败护栏而跳过 35B 自愈 */
+  persistentFailureSkipped?: boolean;
+  /** 关联的失败簇状态与快照 ID */
+  clusterState?: FailureClusterState;
+  snapshotId?: string;
 }
 
 /** Hybrid QA-RAG 图谱与检索类型 */

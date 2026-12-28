@@ -12,7 +12,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  FailureBundle,
+  FailureClusterState,
   FourStateVerdict,
+  LocatorCandidateSummary,
   TestCaseSummary,
   TestJobRecord,
   TriageFailureResult,
@@ -25,6 +28,11 @@ import {
   resolveSafeSpecPath,
   validatePatchSafety,
 } from './guardrails.ts';
+import {
+  FailureClusterStore,
+  SnapshotMismatchError,
+  verifyBundleSnapshot,
+} from './failure-cluster.ts';
 
 export type Layer2Enum = 'locator_stale' | 'timing' | 'bad_data' | 'assertion_mismatch';
 
@@ -39,8 +47,73 @@ export interface TriageInput {
   errorContext?: string;
   recentXhr?: Array<{ method?: string; url: string; status: number; bodySummary?: string }>;
   annotations?: Array<{ type: string; description?: string }>;
+  locatorCandidates?: LocatorCandidateSummary[];
+  /** 可选快照锁定 ID：与 job.snapshotId / failureBundle.snapshotId 不一致时立即触发 SnapshotMismatchError */
+  snapshotId?: string;
+  failureBundle?: FailureBundle;
   proposedDiff?: string;
   applyPatch?: boolean;
+}
+
+/** 从入参、用例注解（LOCATOR_CANDIDATES）或 locator-candidates.json 附件提取 Top-5 相似控件候选 */
+export function extractLocatorCandidatesFromCase(
+  input: Pick<TriageInput, 'locatorCandidates' | 'annotations'>,
+  resolvedCase: Pick<TestCaseSummary, 'locatorCandidates' | 'annotations' | 'attachments'>,
+): LocatorCandidateSummary[] {
+  const normalize = (arr: unknown): LocatorCandidateSummary[] => {
+    if (!Array.isArray(arr)) return [];
+    const out: LocatorCandidateSummary[] = [];
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      if (!obj.name && !obj.suggestedLocator) continue;
+      out.push({
+        role: String(obj.role || 'generic'),
+        name: String(obj.name || '').slice(0, 80),
+        score: Number(obj.score || 0),
+        matchReason: String(obj.matchReason || 'candidate'),
+        suggestedLocator: String(obj.suggestedLocator || ''),
+        ...(obj.frameName ? { frameName: String(obj.frameName) } : {}),
+      });
+      if (out.length >= 5) break;
+    }
+    return out;
+  };
+
+  if (input.locatorCandidates && input.locatorCandidates.length > 0) {
+    return normalize(input.locatorCandidates);
+  }
+  if (resolvedCase.locatorCandidates && resolvedCase.locatorCandidates.length > 0) {
+    return normalize(resolvedCase.locatorCandidates);
+  }
+
+  const allAnnotations = [...(input.annotations || []), ...(resolvedCase.annotations || [])];
+  for (const ann of allAnnotations) {
+    if (String(ann.type || '').toUpperCase() === 'LOCATOR_CANDIDATES' && ann.description) {
+      try {
+        const parsed = JSON.parse(ann.description) as { candidates?: unknown } | unknown[];
+        const list = Array.isArray(parsed) ? parsed : parsed.candidates;
+        const normalized = normalize(list);
+        if (normalized.length > 0) return normalized;
+      } catch {
+        // ignore invalid json annotation
+      }
+    }
+  }
+
+  for (const att of resolvedCase.attachments || []) {
+    if (att.name === 'locator-candidates.json' && att.path && fs.existsSync(att.path)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(att.path, 'utf8')) as { candidates?: unknown } | unknown[];
+        const list = Array.isArray(parsed) ? parsed : parsed.candidates;
+        const normalized = normalize(list);
+        if (normalized.length > 0) return normalized;
+      } catch {
+        // ignore unreadable attachment
+      }
+    }
+  }
+  return [];
 }
 
 export interface LlmChoiceClassifier {
@@ -56,6 +129,7 @@ export interface TriageEngineOptions {
   maxRounds?: number;
   envObj?: Record<string, string | undefined>;
   llmClassifier?: LlmChoiceClassifier;
+  clusterStore?: FailureClusterStore;
   fetchImpl?: typeof fetch;
 }
 
@@ -211,6 +285,7 @@ export class FailureTriageEngine {
   readonly maxRounds: number;
   private readonly envObj: Record<string, string | undefined>;
   private readonly customClassifier: LlmChoiceClassifier | null;
+  private readonly clusterStore?: FailureClusterStore;
   private readonly fetchFn: typeof fetch;
   private readonly attemptCounters = new Map<string, number>();
 
@@ -219,6 +294,7 @@ export class FailureTriageEngine {
     this.maxRounds = Math.max(1, Math.min(2, options.maxRounds ?? 2));
     this.envObj = options.envObj ?? process.env;
     this.customClassifier = options.llmClassifier ?? null;
+    this.clusterStore = options.clusterStore;
     this.fetchFn = options.fetchImpl ?? globalThis.fetch;
   }
 
@@ -235,26 +311,65 @@ export class FailureTriageEngine {
     const caseTitle = resolvedCase.title;
     const specFile = input.specFile || resolvedCase.file || input.job?.suiteOrSpec || '';
 
+    // P1 #4 快照锁定校验：禁止跨次运行拼凑 FailureBundle 与任务证据
+    const activeSnapshotId = input.job?.snapshotId || input.failureBundle?.snapshotId || input.snapshotId;
+    if (input.snapshotId && input.job?.snapshotId && input.snapshotId !== input.job.snapshotId) {
+      throw new SnapshotMismatchError(input.job.snapshotId, input.snapshotId, `job=${jobId}`);
+    }
+    if (input.failureBundle && activeSnapshotId) {
+      verifyBundleSnapshot(input.failureBundle, activeSnapshotId);
+    }
+
     // 同一用例计数，超过 2 轮强制熔断
     const counterKey = `${jobId}::${caseId}`;
     const attemptRound = (this.attemptCounters.get(counterKey) || 0) + 1;
     this.attemptCounters.set(counterKey, attemptRound);
     const circuitBreakerTripped = attemptRound > this.maxRounds;
 
-    const errMsg = String(input.errorMessage || resolvedCase.errorMessage || '').trim();
-    const errStackHead = clampLines(String(input.errorStack || resolvedCase.errorStack || ''), 20).text;
+    const errMsg = String(
+      input.errorMessage || input.failureBundle?.errorMessage || resolvedCase.errorMessage || '',
+    ).trim();
+    const errStackHead = clampLines(
+      String(input.errorStack || input.failureBundle?.errorStack || resolvedCase.errorStack || ''),
+      20,
+    ).text;
     const contextClamped = clampLines(String(input.errorContext || ''), 60).text;
-    const recentXhr = (input.recentXhr || []).slice(-5);
+    const recentXhr = (input.recentXhr || input.failureBundle?.recentXhr || []).slice(-5);
     const annotations = input.annotations || resolvedCase.annotations || [];
+    const locatorCandidates = extractLocatorCandidatesFromCase(
+      {
+        locatorCandidates: input.locatorCandidates || input.failureBundle?.locatorCandidates,
+        annotations: input.annotations,
+      },
+      resolvedCase,
+    );
 
     const evidenceSummary: string[] = [];
+    if (activeSnapshotId) evidenceSummary.push(`SnapshotId: ${activeSnapshotId}`);
+    if (input.job?.receiptStatus && input.job.receiptStatus !== 'VALID') {
+      evidenceSummary.push(`ReceiptStatus[${input.job.receiptStatus}]: ${(input.job.receiptReasons || []).join('；')}`);
+    }
     if (errMsg) evidenceSummary.push(`Error: ${errMsg.slice(0, 260)}`);
     for (const a of annotations.slice(0, 5)) {
+      if (String(a.type || '').toUpperCase() === 'LOCATOR_CANDIDATES') continue;
       evidenceSummary.push(`Annotation[${a.type}]: ${a.description || ''}`);
+    }
+    if (locatorCandidates.length > 0) {
+      evidenceSummary.push(
+        `LocatorCandidates(Top-${locatorCandidates.length}): ` +
+          locatorCandidates.map((c) => `${c.role}("${c.name}", score=${c.score}) -> ${c.suggestedLocator}`).join(' | '),
+      );
     }
     for (const x of recentXhr) {
       evidenceSummary.push(`XHR: ${x.method || 'GET'} ${x.url} -> ${x.status}${x.bodySummary ? ` (${x.bodySummary.slice(0, 80)})` : ''}`);
     }
+
+    // P1 #4 持久失败历史护栏：近 >=3 次从未 PASS 的用例直接跳过 35B 自愈，省算力并防洗绿
+    const persistentCheck = this.clusterStore
+      ? this.clusterStore.checkPersistentFailure(specFile, caseTitle || caseId)
+      : null;
+    const clusterState: FailureClusterState | undefined = persistentCheck?.clusterState;
+    let persistentFailureSkipped = false;
 
     // 1. Layer 1：确定性规则引擎优先拦截（0 算力，<10ms）
     const layer1 = this.classifyLayer1({ errMsg, errStackHead, contextClamped, recentXhr, annotations });
@@ -273,6 +388,14 @@ export class FailureTriageEngine {
       allowPatch = false; // Layer 1 命中的业务 Bug / 假绿 / 鉴权失效 / 框架缺陷全部禁止改业务用例
       reasonDetail = layer1.reason;
       nextStepHint = layer1.action;
+    } else if (persistentCheck?.persistent) {
+      persistentFailureSkipped = true;
+      triageLayer = 'rule';
+      rootCauseEnum = 'assertion_mismatch';
+      mappedVerdict = 'SUSPECT_BUG';
+      allowPatch = false;
+      reasonDetail = `命中持久失败历史护栏（PERSISTENT_FAILURE：近 ${persistentCheck.totalRuns} 次运行从未 PASS，当前簇状态=${clusterState || 'flaky_watch'}），已自动跳过 35B 自愈草案生成`;
+      nextStepHint = '连续多次从未通过的用例极可能为真实产品缺陷或环境/权限缺口，请人工裁决后修产品或标 test.fixme()，严禁反复 AI 自愈洗绿';
     } else {
       // 2. Layer 2：本地 35B 单选枚举（严格 ≤150 行证据）；无网关时走本地启发式降级
       const evidencePayload = clampLines(
@@ -281,6 +404,14 @@ export class FailureTriageEngine {
           `Spec: ${specFile}`,
           `Error: ${errMsg}`,
           errStackHead ? `Stack(top20):\n${errStackHead}` : '',
+          locatorCandidates.length > 0
+            ? `TopLocatorCandidates:\n${locatorCandidates
+                .map(
+                  (c, idx) =>
+                    `${idx + 1}. [${c.role}] "${c.name}" (score=${c.score}, ${c.matchReason}) => ${c.suggestedLocator}`,
+                )
+                .join('\n')}`
+            : '',
           contextClamped ? `DOM/ErrorContext(<=60):\n${contextClamped}` : '',
           recentXhr.length > 0 ? `RecentXHR:\n${recentXhr.map((x) => `${x.method || 'GET'} ${x.url} -> ${x.status}`).join('\n')}` : '',
         ]
@@ -327,7 +458,10 @@ export class FailureTriageEngine {
     const applyPatchRequested = input.applyPatch === true;
     let patchApplied = false;
 
-    if (circuitBreakerTripped) {
+    if (input.job?.receiptStatus === 'STALE') {
+      allowPatch = false;
+      guardBlockedReason = `回执已标记 STALE（旧提交/脚本已变更），严禁基于陈旧运行结果落盘修补：${(input.job.receiptReasons || []).join('；')}`;
+    } else if (circuitBreakerTripped) {
       allowPatch = false;
       guardBlockedReason = `已触发 2 轮自愈硬熔断（当前第 ${attemptRound} 轮 > 上限 ${this.maxRounds} 轮），严禁继续自动修补，请人工排查 Trace 与截图`;
     } else if (proposedDiff) {
@@ -378,6 +512,7 @@ export class FailureTriageEngine {
       guardBlockedReason,
       patchApplied,
       hasProposedDiff: Boolean(proposedDiff),
+      locatorCandidates,
     });
 
     return {
@@ -397,6 +532,10 @@ export class FailureTriageEngine {
       planMarkdown,
       proposedDiff: allowPatch ? proposedDiff : undefined,
       evidenceSummary,
+      ...(locatorCandidates.length > 0 ? { locatorCandidates } : {}),
+      ...(persistentFailureSkipped ? { persistentFailureSkipped: true } : {}),
+      ...(clusterState ? { clusterState } : {}),
+      ...(activeSnapshotId ? { snapshotId: activeSnapshotId } : {}),
     };
   }
 
@@ -434,16 +573,31 @@ export class FailureTriageEngine {
     const combined = `${ctx.errMsg}\n${ctx.errStackHead}\n${ctx.contextClamped}`;
     const annTypes = ctx.annotations.map((a) => String(a.type || '').toUpperCase());
 
-    // 1) NO_API 假绿拦截
+    // 1) NO_API 假绿拦截 & ACTION_MAY_HAVE_COMMITTED 防双写拦截
     if (
       annTypes.includes('NO_API') ||
       /\bNO_API\b|业务接口捕获数为\s*0|未捕获到匹配|expect\(true\)\.toBe\(true\)/i.test(combined)
     ) {
+      const mayCommit = /ACTION_MAY_HAVE_COMMITTED/.test(combined);
       return {
         rootCause: 'NO_API_FALSE_GREEN',
         verdict: 'FIX_CASE',
-        reason: '命中 ADR-07 假绿硬拦截：未捕获有效业务接口（NO_API）或存在恒真断言',
-        action: '检查是否先挂载 waitForResponse 再点击、接口匹配正则是否过窄、或页面按钮实际未触发后端请求',
+        reason: mayCommit
+          ? '命中 ACTION_MAY_HAVE_COMMITTED + NO_API 护栏：点击已派发但未捕获响应，严禁盲目重试以防业务双写'
+          : '命中 ADR-07 假绿硬拦截：未捕获有效业务接口（NO_API）或存在恒真断言',
+        action: mayCommit
+          ? '先人工核实被测系统是否已实际落库/提交，确认无重复单据后再排查 waitForResponse 正则与接口链路'
+          : '检查是否先挂载 waitForResponse 再点击、接口匹配正则是否过窄、或页面按钮实际未触发后端请求',
+      };
+    }
+
+    // 1b) 未处理的原生浏览器弹窗硬失败（UNHANDLED_DIALOG / INVALID_STATE）
+    if (annTypes.includes('UNHANDLED_DIALOG') || /UNHANDLED_DIALOG|未声明的原生浏览器弹窗/.test(combined)) {
+      return {
+        rootCause: 'SUSPECT_BUG',
+        verdict: 'SUSPECT_BUG',
+        reason: '检测到未声明的原生浏览器弹窗（alert/confirm/prompt），DialogGuard 已强制拦截防止页面死锁或静默吞错',
+        action: '排查是否被测系统意外弹出原生告警；若属预期交互，请在用例中显式注册 dialogGuard.expectDialog(...) 声明预期文案与动作',
       };
     }
 
@@ -542,6 +696,7 @@ export class FailureTriageEngine {
     guardBlockedReason?: string;
     patchApplied: boolean;
     hasProposedDiff: boolean;
+    locatorCandidates?: LocatorCandidateSummary[];
   }): string {
     const lines = [
       `## 失败归因计划（计划先行 · 默认只读）`,
@@ -551,6 +706,12 @@ export class FailureTriageEngine {
       `- **归因依据**：${p.reasonDetail}`,
       `- **处置建议**：${p.nextStepHint || '请人工查看 Playwright Trace 与截图确认'}`,
     ];
+    if (p.locatorCandidates && p.locatorCandidates.length > 0) {
+      lines.push(`- **当前页面 Top-${p.locatorCandidates.length} 近邻控件候选**：`);
+      for (const c of p.locatorCandidates) {
+        lines.push(`  - \`${c.role}\` **${c.name}** (score=${c.score}, ${c.matchReason}) → \`${c.suggestedLocator}\``);
+      }
+    }
     if (p.guardBlockedReason) {
       lines.push(`- **安全锁拦截**：${p.guardBlockedReason}`);
     }

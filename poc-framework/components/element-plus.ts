@@ -71,6 +71,22 @@ export interface FieldValidationResult {
   allErrors: string[];
 }
 
+export interface CheckboxOrRadioOptions {
+  /** 限定控件类型（默认 any 同时匹配 el-checkbox / el-radio） */
+  kind?: 'any' | 'checkbox' | 'radio';
+  timeout?: number;
+  /** 点击后轮询确认选中态真实翻转的超时时间（默认 2000ms，未真翻转必报错防假绿） */
+  verifyTimeoutMs?: number;
+}
+
+export interface CheckboxOrRadioResult {
+  checked: boolean;
+  changed: boolean;
+  usedStandIn: boolean;
+  via: 'already-matched' | 'native-input' | 'label-stand-in';
+  matchedKind: 'checkbox' | 'radio' | 'native';
+}
+
 const VISIBLE_POPPER_OPTION_SELECTOR = [
   '.el-popper[aria-hidden="false"] .el-select-dropdown__item:not(.is-disabled):visible',
   '.el-select-dropdown:visible .el-select-dropdown__item:not(.is-disabled):visible',
@@ -205,6 +221,59 @@ export function buildStandaloneInputByLabelLocator(scope: ScopeLike, labelText: 
     `${leafLabel}/following-sibling::*[1][count(descendant-or-self::*[${STANDALONE_INPUT_PRED}])=1 and not(descendant-or-self::*[${NON_PAGINATION_SELECT_PRED}])]/descendant-or-self::*[${STANDALONE_INPUT_PRED}][1]`,
   ].join(' | ');
   return scope.locator(`xpath=${xpath}`).first();
+}
+
+/**
+ * 源自 e2e-inc/e2e (`actions.ts#pickStandIn`)：构造 Element Plus 隐藏 Checkbox / Radio 替身候选列表。
+ * Element Plus 将原生 `<input type="checkbox|radio">` 藏在 `<label class="el-checkbox|el-radio">` 样式 span 下
+ * （`opacity: 0; z-index: -1; width: 0; height: 0`），直接点原生 input 易报错；本函数返回 (可见替身容器, 原生 input) 对。
+ */
+export function buildCheckboxOrRadioCandidates(
+  scope: ScopeLike,
+  labelText: string,
+  kind: 'any' | 'checkbox' | 'radio' = 'any',
+): Array<{ matchedKind: 'checkbox' | 'radio' | 'native'; wrapper: Locator; input: Locator }> {
+  const lit = xpathLiteral(String(labelText || '').trim());
+  const list: Array<{ matchedKind: 'checkbox' | 'radio' | 'native'; wrapper: Locator; input: Locator }> = [];
+
+  if (kind === 'any' || kind === 'checkbox') {
+    const cbWrap = scope
+      .locator(
+        `xpath=.//label[contains(concat(" ",normalize-space(@class)," ")," el-checkbox ") and contains(normalize-space(),${lit})]`,
+      )
+      .first();
+    list.push({
+      matchedKind: 'checkbox',
+      wrapper: cbWrap,
+      input: cbWrap.locator('input[type="checkbox"]').first(),
+    });
+  }
+
+  if (kind === 'any' || kind === 'radio') {
+    const rdWrap = scope
+      .locator(
+        `xpath=.//label[contains(concat(" ",normalize-space(@class)," ")," el-radio ") and contains(normalize-space(),${lit})]`,
+      )
+      .first();
+    list.push({
+      matchedKind: 'radio',
+      wrapper: rdWrap,
+      input: rdWrap.locator('input[type="radio"]').first(),
+    });
+  }
+
+  const nativeWrap = scope
+    .locator(
+      `xpath=.//label[contains(normalize-space(),${lit})][.//input[@type="checkbox" or @type="radio"]]`,
+    )
+    .first();
+  list.push({
+    matchedKind: 'native',
+    wrapper: nativeWrap,
+    input: nativeWrap.locator('input[type="checkbox"], input[type="radio"]').first(),
+  });
+
+  return list;
 }
 
 export class ElementPlusAdapter {
@@ -474,5 +543,130 @@ export class ElementPlusAdapter {
     options: { timeoutMs?: number; intervalMs?: number } = {},
   ): Promise<ToastMatchResult> {
     return waitForToastMatch(this.page, pattern, options);
+  }
+
+  /**
+   * P0 #3（源自 e2e-inc/e2e `pickStandIn` + `setChecked`）：
+   * 专为 Element Plus 隐藏 Checkbox / Radio 打造的替身点击与状态真翻转轮询：
+   *   1) 拒绝点击 disabled / is-disabled 控件；
+   *   2) 状态已匹配时直接幂等返回；
+   *   3) 若原生 <input> 被隐藏（opacity:0 / z-index:-1 / 0x0 / 不可见），自动切换点击关联可见 <label> 替身；
+   *   4) 点击后轮询验证 checked 状态真实翻转至目标值，未真翻转必报错防假绿。
+   */
+  async setCheckboxOrRadio(
+    scope: ScopeLike,
+    labelText: string,
+    desiredChecked = true,
+    opts: CheckboxOrRadioOptions = {},
+  ): Promise<CheckboxOrRadioResult> {
+    const { kind = 'any', timeout = 10_000, verifyTimeoutMs = 2_000 } = opts;
+    await dismissDriverGuide(this.page).catch(() => {});
+
+    const candidates = buildCheckboxOrRadioCandidates(scope, labelText, kind);
+    const deadline = Date.now() + timeout;
+    let picked: { matchedKind: 'checkbox' | 'radio' | 'native'; wrapper: Locator; input: Locator } | null = null;
+
+    while (Date.now() <= deadline) {
+      for (const cand of candidates) {
+        if (await cand.wrapper.isVisible().catch(() => false)) {
+          picked = cand;
+          break;
+        }
+      }
+      if (picked || Date.now() >= deadline) break;
+      await this.page.waitForTimeout?.(150);
+    }
+
+    if (!picked) {
+      throw new Error(
+        `ElementPlusAdapter.setCheckboxOrRadio 未找到可见选项（label="${labelText}", kind=${kind}, 超时 ${timeout}ms）`,
+      );
+    }
+
+    const readChecked = async (): Promise<boolean> => {
+      if (typeof picked!.input.isChecked === 'function') {
+        const val = await picked!.input.isChecked().catch(() => null);
+        if (typeof val === 'boolean') return val;
+      }
+      return picked!.wrapper
+        .evaluate((el: Element) => {
+          const inp = el.querySelector('input[type="checkbox"], input[type="radio"]') as HTMLInputElement | null;
+          if (inp) return Boolean(inp.checked);
+          return el.classList.contains('is-checked') || el.getAttribute('aria-checked') === 'true';
+        })
+        .catch(() => false);
+    };
+
+    const isDisabled = async (): Promise<boolean> => {
+      const inpDisabled = await picked!.input.isDisabled?.().catch(() => false);
+      if (inpDisabled) return true;
+      return picked!.wrapper
+        .evaluate(
+          (el: Element) =>
+            el.classList.contains('is-disabled') ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            Boolean((el.querySelector('input') as HTMLInputElement | null)?.disabled),
+        )
+        .catch(() => false);
+    };
+
+    if (await isDisabled()) {
+      throw new Error(`ElementPlusAdapter.setCheckboxOrRadio 拒绝执行：选项「${labelText}」当前为 disabled 状态`);
+    }
+
+    const beforeChecked = await readChecked();
+    if (beforeChecked === desiredChecked) {
+      return {
+        checked: beforeChecked,
+        changed: false,
+        usedStandIn: false,
+        via: 'already-matched',
+        matchedKind: picked.matchedKind,
+      };
+    }
+
+    // 探测原生 <input> 是否被 Element Plus 隐藏（opacity=0 / z-index<0 / 0x0 / 不可见）
+    const inputVisible = await picked.input.isVisible().catch(() => false);
+    const inputVisuallyHidden =
+      !inputVisible ||
+      (await picked.input
+        .evaluate((el: Element) => {
+          const style = window.getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          const z = Number(style.zIndex);
+          return (
+            Number(style.opacity) === 0 ||
+            (!Number.isNaN(z) && z < 0) ||
+            rect.width <= 1 ||
+            rect.height <= 1 ||
+            style.pointerEvents === 'none'
+          );
+        })
+        .catch(() => true));
+
+    const usedStandIn = inputVisuallyHidden;
+    const clickTarget = usedStandIn ? picked.wrapper : picked.input;
+    await this.driver.safeClick(clickTarget, { timeout });
+
+    // 轮询验证选中态真实翻转（绝不盲信 click 返回）
+    const flipDeadline = Date.now() + Math.max(400, verifyTimeoutMs);
+    while (Date.now() <= flipDeadline) {
+      const nowChecked = await readChecked();
+      if (nowChecked === desiredChecked) {
+        return {
+          checked: nowChecked,
+          changed: true,
+          usedStandIn,
+          via: usedStandIn ? 'label-stand-in' : 'native-input',
+          matchedKind: picked.matchedKind,
+        };
+      }
+      if (Date.now() >= flipDeadline) break;
+      await this.page.waitForTimeout?.(100);
+    }
+
+    throw new Error(
+      `ElementPlusAdapter.setCheckboxOrRadio 状态未翻转（label="${labelText}", 期望 checked=${desiredChecked}，点击方式=${usedStandIn ? 'label-stand-in' : 'native-input'}）`,
+    );
   }
 }
